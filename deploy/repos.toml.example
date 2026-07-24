@@ -1,0 +1,27 @@
+# agentic-git mirror set. Copy to /etc/agentic-git/repos.toml.
+#
+# The list is explicit on purpose. Auto-discovering every repo on an account
+# would mean disk and bandwidth grow without anyone reviewing the change; here,
+# adding a mirror is a diff.
+
+# Where bare mirrors live. Each repo becomes <data_dir>/<name>.git.
+data_dir = "/var/lib/agentic-git/repos"
+
+# Refresh cadence for repos that do not set their own. The systemd timer is what
+# actually schedules runs; this is the intent the timer should match.
+default_interval = "6h"
+
+# name   is the local identity: the directory and the clone path.
+#        Restricted to [A-Za-z0-9._-] because it becomes a filesystem path and
+#        is also accepted from remote clients.
+# source is the upstream. http(s), ssh://, and git@host:path are accepted;
+#        file:// and ext:: are rejected (ext:: executes a command).
+[[repo]]
+name = "infra"
+source = "git@github.com:acme/infra.git"
+# The one that must survive to rebuild the cluster: refresh it more often.
+interval = "1h"
+
+[[repo]]
+name = "odin"
+source = "git@github.com:arcbjorn/odin.git"
