@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="430" viewBox="0 0 880 430" role="img" aria-label="agentic-git architecture. GitHub is fetched into a mirror that verifies each clone, storing bare mirrors on disk. Those are served two ways: git over SSH on port 2223, and a JSON read API on port 2224. Agents connect with their own key or token, each scoped to specific repositories.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8c959f"/></marker></defs>
+<rect width="880" height="430" fill="#ffffff"/>
+<text x="40" y="40" fill="#59636e" font-size="10.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="700" letter-spacing=".08em">UPSTREAM</text>
+<rect x="40" y="54" width="150" height="72" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="60" y="82" fill="#1f2328" font-size="14" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="600">GitHub</text>
+<text x="60" y="101" fill="#59636e" font-size="11.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="normal">source of truth</text>
+<text x="60" y="118" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">never written to</text>
+<path d="M 190 90 L 226 90" fill="none" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="232" y="40" fill="#59636e" font-size="10.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="700" letter-spacing=".08em">AGENTIC-GIT</text>
+<rect x="232" y="54" width="236" height="72" rx="8" fill="#ffffff" stroke="#8c959f" stroke-width="1"/>
+<text x="252" y="82" fill="#1f2328" font-size="14" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="600">mirror</text>
+<text x="252" y="101" fill="#59636e" font-size="11.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="normal">clone · fetch · prune</text>
+<text x="252" y="118" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">on a systemd timer</text>
+<path d="M 350.0 126 L 350.0 158" fill="none" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="362.0" y="147" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">fsck · HEAD · refs</text>
+<rect x="232" y="158" width="236" height="76" rx="8" fill="#fff8e6" stroke="#d4a72c" stroke-width="1"/>
+<text x="252" y="186" fill="#1f2328" font-size="14" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="600">bare mirrors</text>
+<text x="252" y="205" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">/var/lib/agentic-git</text>
+<text x="252" y="223" fill="#59636e" font-size="11.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="normal">last attempt vs. last success</text>
+<path d="M 350.0 234 L 350.0 258" fill="none" stroke="#8c959f" stroke-width="1.6"/>
+<path d="M 150 258 L 550 258" fill="none" stroke="#8c959f" stroke-width="1.6"/>
+<path d="M 150 258 L 150 292" fill="none" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M 550 258 L 550 292" fill="none" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="40" y="282" fill="#59636e" font-size="10.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="700" letter-spacing=".08em">SERVE  ·  READ-ONLY BY DEFAULT</text>
+<rect x="40" y="292" width="220" height="74" rx="8" fill="#ffffff" stroke="#8c959f" stroke-width="1"/>
+<text x="60" y="319" fill="#1f2328" font-size="14" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="600">sshd</text>
+<text x="104" y="319" fill="#59636e" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">:2223</text>
+<text x="60" y="339" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">git-upload-pack</text>
+<text x="60" y="356" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">git-receive-pack</text>
+<rect x="440" y="292" width="220" height="74" rx="8" fill="#ffffff" stroke="#8c959f" stroke-width="1"/>
+<text x="460" y="319" fill="#1f2328" font-size="14" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="600">api</text>
+<text x="492" y="319" fill="#59636e" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">:2224</text>
+<text x="460" y="339" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">/v1/log /tree /blob</text>
+<text x="460" y="356" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">/diff /search /refs</text>
+<rect x="40" y="380" width="220" height="30" rx="6" fill="#fff1e5" stroke="#e0a76b" stroke-width="1"/>
+<text x="56" y="400" fill="#8a4b00" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="700">needs -allow-push + write=</text>
+<text x="440" y="400" fill="#59636e" font-size="11.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="normal">token digest, never plaintext</text>
+<text x="636" y="40" fill="#59636e" font-size="10.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="700" letter-spacing=".08em">AGENTS</text>
+<rect x="636" y="54" width="184" height="180" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="656" y="84" fill="#1f2328" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="600">watch</text>
+<text x="656" y="101" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">read=*</text>
+<text x="656" y="130" fill="#1f2328" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="600">builder</text>
+<text x="656" y="147" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">read=odin</text>
+<text x="656" y="176" fill="#1f2328" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="600">deployer</text>
+<text x="656" y="193" fill="#59636e" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-weight="normal">write=infra</text>
+<text x="656" y="216" fill="#59636e" font-size="10.5" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="normal">one key each</text>
+<path d="M 728.0 234 L 728.0 329 L 660 329" fill="none" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="636" y="252" fill="#59636e" font-size="11" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="normal">ungranted repo 404s,</text>
+<text x="636" y="268" fill="#59636e" font-size="11" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="normal">same as a missing one</text>
+</svg>
