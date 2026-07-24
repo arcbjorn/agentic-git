@@ -2,6 +2,7 @@ package githttp
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -506,5 +507,105 @@ func TestBothBasicAuthConventions(t *testing.T) {
 	}
 	if got := get("git", "wrong"); got != http.StatusUnauthorized {
 		t.Errorf("bad token: status = %d, want 401", got)
+	}
+}
+
+// Fetch negotiation is bounded, since a client can pad a want/have list for
+// free. The check happens before any header is written so the client gets a
+// real 413 rather than a 200 carrying a truncated conversation.
+func TestOversizedFetchRejected(t *testing.T) {
+	git := requireGit(t)
+	dataDir := t.TempDir()
+	seedRepo(t, git, dataDir, "demo")
+	tokens, token := tokenFor(t, "reader:read=demo")
+
+	ts, _ := testEnv(t, Config{
+		DataDir:          dataDir,
+		Tokens:           tokens,
+		Git:              git,
+		MaxRequestBuffer: 1024,
+	})
+
+	req, err := http.NewRequest("POST", ts.URL+"/demo.git/git-upload-pack",
+		strings.NewReader(strings.Repeat("x", 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", resp.StatusCode)
+	}
+}
+
+// Regression: the request-size cap must not apply to pushes. There the body is
+// the pack itself, so a byte limit becomes a limit on repository size -- an
+// earlier version of this capped receive-pack and a large push died with
+// "early EOF", which reads like a network fault rather than a policy.
+func TestLargePushIsNotCapped(t *testing.T) {
+	git := requireGit(t)
+	dataDir := t.TempDir()
+	emptyRepo(t, git, dataDir, "scratch")
+	tokens, token := tokenFor(t, "deployer:write=scratch")
+
+	auditLog, err := audit.Open(filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditLog.Close()
+
+	// A deliberately tiny cap: if it were applied to pushes, this could not
+	// possibly succeed.
+	ts, _ := testEnv(t, Config{
+		DataDir:          dataDir,
+		Tokens:           tokens,
+		Git:              git,
+		Audit:            auditLog,
+		IsNative:         func(string) bool { return true },
+		MaxRequestBuffer: 2048,
+	})
+
+	work := t.TempDir()
+	// Incompressible content, so the pack really does exceed the cap.
+	payload := make([]byte, 512*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "blob.bin"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "--quiet", "-b", "main"},
+		{"config", "user.email", "t@example.com"},
+		{"config", "user.name", "T"},
+		{"add", "blob.bin"},
+		{"commit", "--quiet", "-m", "large"},
+		{"remote", "add", "origin", gitURL(ts, token, "scratch")},
+	} {
+		if out, err := runGit(t, work, args...); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+
+	if out, err := runGit(t, work, "push", "--quiet", "origin", "main"); err != nil {
+		t.Fatalf("a push larger than MaxRequestBuffer must still succeed: %v: %s", err, out)
+	}
+
+	// And the data must have arrived intact, not merely been accepted.
+	res, err := git.Run(context.Background(), filepath.Join(dataDir, "scratch.git"),
+		"cat-file", "-s", "main:blob.bin")
+	if err != nil {
+		t.Fatalf("read pushed blob: %v", err)
+	}
+	if strings.TrimSpace(res.Stdout) != "524288" {
+		t.Errorf("pushed blob size = %s, want 524288", strings.TrimSpace(res.Stdout))
 	}
 }

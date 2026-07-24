@@ -57,6 +57,11 @@ type Config struct {
 	// Audit records accepted ref updates. Required whenever writes are
 	// possible.
 	Audit *audit.Log
+	// MaxRequestBuffer bounds a fetch negotiation request, after decompression.
+	// Zero means DefaultMaxRequestBuffer. This is the analogue of git's
+	// GIT_HTTP_MAX_REQUEST_BUFFER, and like it does not apply to pushes, where
+	// the body is the pack itself.
+	MaxRequestBuffer int64
 }
 
 // Server serves git over smart HTTP.
@@ -203,6 +208,14 @@ func (s *Server) native(repo string) bool {
 	return s.cfg.IsNative != nil && s.cfg.IsNative(repo)
 }
 
+// maxRequestBuffer is the limit for fetch negotiation, defaulted when unset.
+func (s *Server) maxRequestBuffer() int64 {
+	if s.cfg.MaxRequestBuffer > 0 {
+		return s.cfg.MaxRequestBuffer
+	}
+	return DefaultMaxRequestBuffer
+}
+
 // handleInfoRefs advertises refs for the requested service.
 //
 // A request with no service parameter is a dumb-protocol client. Rather than
@@ -265,7 +278,21 @@ func (s *Server) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("upload-pack", "repo", name, "transport", "http")
 
-	body, err := decodeBody(r)
+	// Fetch negotiation is bounded: the body is a want/have list the client can
+	// pad for free.
+	max := s.maxRequestBuffer()
+
+	// Reject on the declared length first. Once the response header is written
+	// the status is fixed, so a body that only reveals its size mid-stream can
+	// no longer produce a 413 -- the client would see a 200 carrying a
+	// truncated conversation instead. ContentLength is a hint, so the reader
+	// below still enforces the limit for chunked or misdeclared bodies.
+	if r.ContentLength > max {
+		http.Error(w, "request body exceeds the maximum size", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	body, err := decodeBody(r, max)
 	if err != nil {
 		http.Error(w, "could not read request body", http.StatusBadRequest)
 		return

@@ -355,6 +355,12 @@ between a backup and the belief in one.
   `git-http-backend`, this is a cheap CSRF defence: a browser form cannot send
   that content type, so a cross-origin POST cannot reach the git RPC using a
   victim's cached credentials.
+- **Fetch negotiation is size-bounded.** An upload-pack request body is capped
+  at 10 MiB by default (`-max-request`), the same default as git's
+  `GIT_HTTP_MAX_REQUEST_BUFFER`, and the limit is applied *after* decompression
+  so a gzip bomb cannot bypass it. Oversized requests get 413. The cap does not
+  apply to pushes: there the body is the pack itself, so a byte limit would be a
+  limit on repository size.
 - **The subprocess environment is built from nothing.** `GIT_PROTOCOL` is the
   only client-supplied variable that reaches git, and only after being validated
   against an allowlist of the exact values the protocol negotiates. Every other

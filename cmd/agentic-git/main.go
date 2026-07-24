@@ -49,7 +49,7 @@ Usage:
   agentic-git verify [-config FILE] [REPO...]
   agentic-git audit  [-audit FILE] [-json] [-repo NAME] [-kind KIND]
   agentic-git api    [-config FILE] [-tokens FILE] [-addr ADDR]
-  agentic-git http   [-config FILE] [-tokens FILE] [-addr ADDR] [-allow-push]
+  agentic-git http   [-config FILE] [-tokens FILE] [-addr ADDR] [-allow-push] [-max-request N]
   agentic-git token  NAME:read=REPOS
   agentic-git keygen [-host-key FILE]
 
@@ -685,6 +685,8 @@ func cmdHTTP(ctx context.Context, args []string) error {
 	jsonLog := fs.Bool("json", false, "log in JSON")
 	allowPush := fs.Bool("allow-push", false, "accept pushes to mirrors (native repos always accept them)")
 	auditPath := fs.String("audit", "/var/lib/agentic-git/audit.jsonl", "append-only audit log for accepted writes")
+	maxRequest := fs.Int64("max-request", githttp.DefaultMaxRequestBuffer,
+		"maximum fetch negotiation request in bytes (does not limit push size)")
 	_ = fs.Parse(args)
 
 	log := newLogger(*jsonLog)
@@ -707,11 +709,12 @@ func cmdHTTP(ctx context.Context, args []string) error {
 	}
 
 	serveCfg := githttp.Config{
-		DataDir:   cfg.DataDir,
-		Tokens:    tokens,
-		Git:       git,
-		Logger:    log,
-		AllowPush: *allowPush,
+		DataDir:          cfg.DataDir,
+		Tokens:           tokens,
+		Git:              git,
+		Logger:           log,
+		AllowPush:        *allowPush,
+		MaxRequestBuffer: *maxRequest,
 	}
 
 	natives := nativeNames(cfg)

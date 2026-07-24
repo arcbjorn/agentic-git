@@ -24,7 +24,10 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request) {
 	id, _ := s.identify(r)
 	s.log.Info("receive-pack", "identity", id.Name, "repo", name, "transport", "http")
 
-	body, err := decodeBody(r)
+	// Unbounded on purpose: here the request body is the pack being pushed, so
+	// a byte cap would be a cap on repository size. See
+	// DefaultMaxRequestBuffer.
+	body, err := decodeBody(r, 0)
 	if err != nil {
 		http.Error(w, "could not read request body", http.StatusBadRequest)
 		return
