@@ -1,0 +1,53 @@
+# One-shot mirror sync, driven by agentic-git-mirror.timer.
+#
+# A timer rather than the built-in `-once=false` loop: systemd already knows how
+# to schedule, restart, and log, and a crashed one-shot is visibly failed rather
+# than a daemon that quietly stopped ticking.
+#
+# Deployment is a copy, not an install:
+#   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o agentic-git ./cmd/agentic-git
+#   scp agentic-git server:/usr/local/bin/agentic-git
+
+[Unit]
+Description=agentic-git mirror sync
+Documentation=https://github.com/arcbjorn/agentic-git
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=agentic-git
+Group=agentic-git
+
+ExecStart=/usr/local/bin/agentic-git mirror \
+    -config /etc/agentic-git/repos.toml \
+    -state /var/lib/agentic-git/state.json \
+    -ssh-key /var/lib/agentic-git/id_ed25519 \
+    -json
+
+# Mirroring is network- and disk-bound; give it room but do not let a wedged
+# fetch hold the timer slot forever.
+TimeoutStartSec=45min
+
+# This service reads public repositories and writes to one directory. Everything
+# else on the host is off limits.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# The only writable path.
+ReadWritePaths=/var/lib/agentic-git
+
+[Install]
+WantedBy=multi-user.target
