@@ -292,6 +292,10 @@ func (s *Server) handleConn(ctx context.Context, nConn net.Conn, sshCfg *ssh.Ser
 func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request, identity, remote string) {
 	defer ch.Close()
 
+	// Protocol version requested by the client, if any. It arrives as an env
+	// request before the exec, so it is accumulated here and applied below.
+	var protocol string
+
 	for req := range reqs {
 		switch req.Type {
 		case "exec":
@@ -302,9 +306,20 @@ func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan 
 				return
 			}
 			_ = req.Reply(true, nil)
-			status := s.runGitCommand(ctx, ch, identity, remote, cmd)
+			status := s.runGitCommand(ctx, ch, identity, remote, cmd, protocol)
 			sendExitStatus(ch, status)
 			return
+
+		case "env":
+			// Only GIT_PROTOCOL is honoured, and only after validation. Every
+			// other environment variable a client offers is ignored: accepting
+			// arbitrary env would let a remote peer change how git runs.
+			if name, value, err := parseEnvPayload(req.Payload); err == nil && name == "GIT_PROTOCOL" {
+				protocol = gitcmd.ProtocolVersion(value)
+			}
+			if req.WantReply {
+				_ = req.Reply(true, nil)
+			}
 
 		case "shell":
 			_ = req.Reply(false, nil)
@@ -324,7 +339,7 @@ func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan 
 
 // runGitCommand authorizes and executes a git service request, returning the
 // exit status to report to the client.
-func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, remote, cmd string) int {
+func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, remote, cmd, protocol string) int {
 	service, repoArg, err := parseGitCommand(cmd)
 	if err != nil {
 		s.log.Warn("rejected command", "identity", identity, "cmd", cmd, "err", err)
@@ -390,7 +405,7 @@ func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, re
 	}
 
 	s.log.Info("upload-pack", "identity", identity, "repo", name, "access", access.String())
-	if err := s.uploadPack(ctx, ch, path); err != nil {
+	if err := s.uploadPack(ctx, ch, path, protocol); err != nil {
 		s.log.Error("upload-pack failed", "identity", identity, "repo", name, "err", err)
 		return 1
 	}
@@ -435,16 +450,17 @@ func (s *Server) resolveRepo(name string) (string, error) {
 }
 
 // uploadPack streams git-upload-pack between the client and the repository.
-func (s *Server) uploadPack(ctx context.Context, ch ssh.Channel, path string) error {
+func (s *Server) uploadPack(ctx context.Context, ch ssh.Channel, path, protocol string) error {
 	// No --stateless-rpc: that flag is for the HTTP transport, where each
 	// request is a separate invocation. Over SSH this is one long-lived
 	// bidirectional conversation, which is upload-pack's default mode.
 	return s.cfg.Git.RunPipe(ctx, gitcmd.Pipe{
-		Dir:    "",
-		Args:   []string{"upload-pack", "--", path},
-		Stdin:  ch,
-		Stdout: ch,
-		Stderr: ch.Stderr(),
+		Dir:      "",
+		Args:     []string{"upload-pack", "--", path},
+		Stdin:    ch,
+		Stdout:   ch,
+		Stderr:   ch.Stderr(),
+		Protocol: protocol,
 	})
 }
 
@@ -464,6 +480,32 @@ func parseExecPayload(payload []byte) (string, error) {
 		return "", errors.New("declared length exceeds payload")
 	}
 	return string(payload[4 : 4+n]), nil
+}
+
+// parseEnvPayload extracts a name/value pair from an SSH env request. The
+// payload is two length-prefixed strings per RFC 4254 §6.4.
+func parseEnvPayload(payload []byte) (name, value string, err error) {
+	name, rest, err := readString(payload)
+	if err != nil {
+		return "", "", err
+	}
+	value, _, err = readString(rest)
+	if err != nil {
+		return "", "", err
+	}
+	return name, value, nil
+}
+
+// readString reads one length-prefixed string, returning it and the remainder.
+func readString(b []byte) (string, []byte, error) {
+	if len(b) < 4 {
+		return "", nil, errors.New("payload too short")
+	}
+	n := int(b[0])<<24 | int(b[1])<<16 | int(b[2])<<8 | int(b[3])
+	if n < 0 || 4+n > len(b) {
+		return "", nil, errors.New("declared length exceeds payload")
+	}
+	return string(b[4 : 4+n]), b[4+n:], nil
 }
 
 // ErrUnsupportedService reports a command that is not a permitted git service.

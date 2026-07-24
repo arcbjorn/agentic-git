@@ -106,6 +106,23 @@ func (r *Runner) env() []string {
 	return env
 }
 
+// ProtocolVersion sanitizes a client-supplied GIT_PROTOCOL value.
+//
+// Git's own transports pass this string through to the server, and it may carry
+// extra colon-separated keys beyond the version. Rather than reason about which
+// of those are safe, this accepts only the exact forms the protocol actually
+// negotiates and drops everything else. Anything unrecognised yields "", which
+// leaves the subprocess on the default (v0) — a client asking for something
+// unknown gets the old protocol, not an unfiltered environment variable.
+func ProtocolVersion(s string) string {
+	switch s {
+	case "version=2", "version=1":
+		return s
+	default:
+		return ""
+	}
+}
+
 // Result carries the outcome of a git invocation.
 type Result struct {
 	Stdout string
@@ -162,6 +179,12 @@ type Pipe struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+	// Protocol is the value of GIT_PROTOCOL to pass to the subprocess, which is
+	// how a client negotiates wire protocol v2. It arrives from a remote client,
+	// so it is validated by ProtocolVersion rather than forwarded verbatim: the
+	// environment is otherwise constructed from nothing precisely so a remote
+	// peer cannot influence how git runs.
+	Protocol string
 }
 
 // RunPipe executes git with streaming I/O.
@@ -184,6 +207,11 @@ func (r *Runner) RunPipe(ctx context.Context, p Pipe) error {
 	cmd := exec.CommandContext(ctx, r.bin(), p.Args...)
 	cmd.Dir = p.Dir
 	cmd.Env = r.env()
+	// Validated, not forwarded: ProtocolVersion returns "" for anything it does
+	// not recognise, so an unexpected value cannot reach the subprocess.
+	if v := ProtocolVersion(p.Protocol); v != "" {
+		cmd.Env = append(cmd.Env, "GIT_PROTOCOL="+v)
+	}
 	cmd.Stdout = p.Stdout
 	cmd.Stderr = p.Stderr
 

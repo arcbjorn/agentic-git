@@ -638,3 +638,49 @@ func TestAllowPushRequiresAuditLog(t *testing.T) {
 		t.Fatalf("error should mention the audit log, got: %v", err)
 	}
 }
+
+// The SSH transport negotiates v2 with an env request before the exec. Ignoring
+// it silently downgrades every client, as it did before GIT_PROTOCOL was
+// plumbed through.
+func TestProtocolV2OverSSH(t *testing.T) {
+	git, port, clientKey, _, _ := pushEnv(t, "reader:read=demo", false)
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "work")
+
+	sshCmd := fmt.Sprintf(
+		"ssh -i %s -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p %s",
+		clientKey, port)
+
+	// GIT_TRACE_PACKET reveals which protocol the client and server settled on.
+	cmd := exec.Command("git", "-c", "protocol.version=2",
+		"clone", "--quiet", fmt.Sprintf("ssh://git@127.0.0.1:%s/demo.git", port), dest)
+	cmd.Env = append(os.Environ(),
+		"GIT_SSH_COMMAND="+sshCmd,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_TRACE_PACKET=1",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("clone over ssh failed: %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), "version 2") {
+		t.Error("client requested v2 over ssh but the server did not negotiate it")
+	}
+	_ = git
+}
+
+// Only GIT_PROTOCOL is honoured. Accepting arbitrary env from a remote peer
+// would let it change how git runs -- GIT_DIR alone would redirect the
+// repository out from under every path check.
+func TestArbitraryEnvIsIgnored(t *testing.T) {
+	cases := map[string]string{
+		"unknown version": "version=9",
+		"injection":       "version=2:GIT_DIR=/etc",
+		"unrelated var":   "GIT_DIR=/etc",
+	}
+	for label, value := range cases {
+		if got := gitcmd.ProtocolVersion(value); got != "" {
+			t.Errorf("%s: ProtocolVersion(%q) = %q, want \"\"", label, value, got)
+		}
+	}
+}

@@ -144,3 +144,31 @@ func TestSSHKeyProducesBatchModeCommand(t *testing.T) {
 		}
 	}
 }
+
+// GIT_PROTOCOL arrives from a remote client, so only the exact values the
+// protocol negotiates are accepted. Anything else yields "", which leaves the
+// subprocess on the default rather than forwarding an unvetted value.
+func TestProtocolVersion(t *testing.T) {
+	valid := []string{"version=2", "version=1"}
+	for _, s := range valid {
+		if got := ProtocolVersion(s); got != s {
+			t.Errorf("ProtocolVersion(%q) = %q, want %q", s, got, s)
+		}
+	}
+
+	rejected := []string{
+		"",
+		"version=0",
+		"version=3",
+		"version=2:extra",
+		"VERSION=2",
+		"version=2\nGIT_DIR=/etc",
+		"GIT_DIR=/etc",
+		"version=2 ",
+	}
+	for _, s := range rejected {
+		if got := ProtocolVersion(s); got != "" {
+			t.Errorf("ProtocolVersion(%q) = %q, want \"\"", s, got)
+		}
+	}
+}
