@@ -684,3 +684,74 @@ func TestArbitraryEnvIsIgnored(t *testing.T) {
 		}
 	}
 }
+
+// A session ends at the first exec, but a client is not obliged to send one.
+// The connection deadline is cleared after authentication so large clones can
+// take their time, so without a bound an authenticated peer could hold a
+// goroutine open forever by sending env requests and never execing.
+func TestPreambleRequestsAreBounded(t *testing.T) {
+	git := requireGit(t)
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "repos")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	seedRepo(t, git, dataDir, "demo")
+
+	hostKey, clientKeyPath, authLine := func() (ssh.Signer, string, string) {
+		hk, _, _ := keyPair(t, dir, "host_key")
+		_, ck, al := keyPair(t, dir, "client_key")
+		return hk, ck, al
+	}()
+	_ = clientKeyPath
+
+	reg, err := authz.ParseRegistry(strings.NewReader(authLine + " watch:read=*\n"))
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	port := startServer(t, hostKey, reg, dataDir, git)
+
+	// Connect with the raw SSH client so the preamble can be driven directly.
+	signer, err := ssh.ParsePrivateKey(mustRead(t, clientKeyPath))
+	if err != nil {
+		t.Fatalf("parse client key: %v", err)
+	}
+	conn, err := ssh.Dial("tcp", "127.0.0.1:"+port, &ssh.ClientConfig{
+		User:            "git",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	sess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	defer sess.Close()
+
+	// Far more env requests than any real client sends. The server must cut the
+	// session off rather than servicing them indefinitely.
+	var lastErr error
+	for i := 0; i < 200; i++ {
+		if err := sess.Setenv("GIT_PROTOCOL", "version=2"); err != nil {
+			lastErr = err
+			break
+		}
+	}
+	if lastErr == nil {
+		t.Error("server accepted 200 env requests without bounding the preamble")
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

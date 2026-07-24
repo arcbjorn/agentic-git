@@ -296,7 +296,27 @@ func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan 
 	// request before the exec, so it is accumulated here and applied below.
 	var protocol string
 
+	// A session ends at the first exec, but nothing obliges a client to send
+	// one. Since the connection deadline is cleared after authentication so
+	// that large clones can take their time, an authenticated peer could
+	// otherwise hold a goroutine open indefinitely by sending env requests and
+	// never execing. Bounding the preamble costs a legitimate client nothing:
+	// git sends at most a couple of requests before exec.
+	const maxPreamble = 32
+	preamble := 0
+
 	for req := range reqs {
+		preamble++
+		if preamble > maxPreamble {
+			s.log.Warn("too many requests before exec", "identity", identity, "remote", remote)
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			s.fail(ch, "too many requests")
+			sendExitStatus(ch, 1)
+			return
+		}
+
 		switch req.Type {
 		case "exec":
 			cmd, err := parseExecPayload(req.Payload)

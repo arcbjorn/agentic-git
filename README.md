@@ -361,6 +361,11 @@ between a backup and the belief in one.
   so a gzip bomb cannot bypass it. Oversized requests get 413. The cap does not
   apply to pushes: there the body is the pack itself, so a byte limit would be a
   limit on repository size.
+- **A session's preamble is bounded.** The connection deadline is cleared after
+  authentication so a large clone can take as long as it needs, so the requests
+  a client may send before `exec` are capped instead. Otherwise an
+  authenticated peer could hold a goroutine open indefinitely by sending `env`
+  requests and never running a command.
 - **The subprocess environment is built from nothing.** `GIT_PROTOCOL` is the
   only client-supplied variable that reaches git, and only after being validated
   against an allowlist of the exact values the protocol negotiates. Every other
