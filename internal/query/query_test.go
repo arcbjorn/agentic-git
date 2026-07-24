@@ -78,6 +78,10 @@ func fixture(t *testing.T) *Engine {
 	return New(git, bare)
 }
 
+// emptyTreeSHA is git's fixed hash for the empty tree, usable as a diff base so
+// every file in a commit shows up as an addition.
+const emptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 // fixtureWith builds a bare repository containing exactly the given files, for
 // tests that need a specific shape rather than the shared history above.
 func fixtureWith(t *testing.T, files map[string]string) *Engine {
@@ -443,6 +447,34 @@ func TestComparePatchIncluded(t *testing.T) {
 	}
 	if !strings.Contains(d.Patch, "needle") {
 		t.Fatalf("patch does not contain the change: %q", truncate(d.Patch, 200))
+	}
+}
+
+// A patch larger than the cap is truncated rather than returned whole, and the
+// per-file statistics still cover every file: only the patch body is bounded.
+func TestComparePatchIsTruncatedAtCap(t *testing.T) {
+	files := map[string]string{}
+	for i := 0; i < 60; i++ {
+		files[fmt.Sprintf("f%02d.txt", i)] = strings.Repeat("some content line\n", 400)
+	}
+	e := fixtureWith(t, files)
+
+	// Against the empty tree, so every file counts as an addition and the patch
+	// is comfortably larger than MaxDiffBytes.
+	d, err := e.Compare(context.Background(), DiffOptions{
+		From: emptyTreeSHA, To: "main", Patch: true,
+	})
+	if err != nil {
+		t.Fatalf("compare: %v", err)
+	}
+	if !d.Truncated {
+		t.Fatalf("an oversized patch should be marked truncated (got %d bytes)", len(d.Patch))
+	}
+	if len(d.Patch) != MaxDiffBytes {
+		t.Errorf("patch = %d bytes, want the cap of %d", len(d.Patch), MaxDiffBytes)
+	}
+	if len(d.Files) != len(files) {
+		t.Errorf("got %d files in the summary, want all %d", len(d.Files), len(files))
 	}
 }
 

@@ -351,7 +351,7 @@ func (e *Engine) Show(ctx context.Context, ref, path string) (*Blob, error) {
 
 	// One byte past the cap, so a file sitting exactly on it is not mislabelled
 	// as truncated.
-	content, err := e.readCapped(ctx, target, MaxBlobBytes+1)
+	content, err := e.readCapped(ctx, []string{"cat-file", "-p", target}, MaxBlobBytes+1)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, target)
 	}
@@ -368,11 +368,14 @@ func (e *Engine) Show(ctx context.Context, ref, path string) (*Blob, error) {
 	return blob, nil
 }
 
-// readCapped runs `cat-file -p` and returns at most max bytes of its output.
+// readCapped runs git and returns at most max bytes of its output.
 //
 // Reading stops as soon as the cap is reached and git is cancelled, so the cost
-// of the call is bounded by max rather than by the size of the object.
-func (e *Engine) readCapped(ctx context.Context, target string, max int64) (string, error) {
+// of the call is bounded by max rather than by how much the command would
+// otherwise produce. Both callers cap output they then truncate anyway, so
+// buffering the whole of it first would only be paying for bytes destined to be
+// discarded.
+func (e *Engine) readCapped(ctx context.Context, args []string, max int64) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -383,7 +386,7 @@ func (e *Engine) readCapped(ctx context.Context, target string, max int64) (stri
 		defer close(done)
 		runErr = e.git.RunPipe(ctx, gitcmd.Pipe{
 			Dir:    e.path,
-			Args:   []string{"cat-file", "-p", target},
+			Args:   args,
 			Stdout: pw,
 			Stderr: io.Discard,
 		})
@@ -485,11 +488,15 @@ func (e *Engine) Compare(ctx context.Context, opts DiffOptions) (*Diff, error) {
 	}
 
 	if opts.Patch {
-		patch, err := e.git.Run(ctx, e.path, "diff", "--find-renames", from, to)
+		// Capped for the same reason as a blob: a single large commit produces
+		// megabytes of patch, and all but MaxDiffBytes of it would be discarded
+		// after being buffered. One byte past the cap distinguishes a patch that
+		// merely reaches it from one that exceeds it.
+		body, err := e.readCapped(ctx,
+			[]string{"diff", "--find-renames", from, to}, MaxDiffBytes+1)
 		if err != nil {
 			return nil, fmt.Errorf("diff patch: %w", err)
 		}
-		body := patch.Stdout
 		if len(body) > MaxDiffBytes {
 			body = body[:MaxDiffBytes]
 			d.Truncated = true
