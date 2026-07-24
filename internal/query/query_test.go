@@ -311,6 +311,47 @@ func TestShowBinaryIsFlaggedNotReturned(t *testing.T) {
 	}
 }
 
+// A file larger than the cap is truncated, and Size still reports the whole
+// file rather than the returned prefix — the flag is only meaningful next to a
+// true size.
+func TestShowTruncatesLargeFileButReportsFullSize(t *testing.T) {
+	const oversize = MaxBlobBytes + 5000
+	e := fixtureWith(t, map[string]string{
+		"big.txt": strings.Repeat("a", oversize),
+	})
+	blob, err := e.Show(context.Background(), "main", "big.txt")
+	if err != nil {
+		t.Fatalf("show: %v", err)
+	}
+	if !blob.Truncated {
+		t.Error("an oversized file should be marked truncated")
+	}
+	if len(blob.Content) != MaxBlobBytes {
+		t.Errorf("content = %d bytes, want the cap of %d", len(blob.Content), MaxBlobBytes)
+	}
+	if blob.Size != oversize {
+		t.Errorf("size = %d, want the full %d", blob.Size, oversize)
+	}
+}
+
+// A file sitting exactly on the cap is complete, not truncated. Reading one
+// byte past the limit is what distinguishes the two.
+func TestShowFileExactlyAtCapIsNotTruncated(t *testing.T) {
+	e := fixtureWith(t, map[string]string{
+		"exact.txt": strings.Repeat("b", MaxBlobBytes),
+	})
+	blob, err := e.Show(context.Background(), "main", "exact.txt")
+	if err != nil {
+		t.Fatalf("show: %v", err)
+	}
+	if blob.Truncated {
+		t.Error("a file exactly at the cap is complete, not truncated")
+	}
+	if len(blob.Content) != MaxBlobBytes {
+		t.Errorf("content = %d bytes, want %d", len(blob.Content), MaxBlobBytes)
+	}
+}
+
 func TestShowMissingPathIsNotFound(t *testing.T) {
 	e := fixture(t)
 	_, err := e.Show(context.Background(), "main", "does/not/exist.txt")

@@ -314,6 +314,13 @@ type Blob struct {
 //
 // Binary files report Binary rather than returning bytes: a base64 blob in a
 // JSON response is useless to a model and expensive to move.
+//
+// At most MaxBlobBytes is ever read into memory. Reading the whole object and
+// slicing afterwards would make a 256KiB answer cost whatever the file happens
+// to weigh -- a 20MiB blob allocated ~84MiB once buffer growth and the string
+// conversion are counted, and any identity with read access could ask for it
+// concurrently. The size is queried separately so truncation still reports what
+// the file actually weighs.
 func (e *Engine) Show(ctx context.Context, ref, path string) (*Blob, error) {
 	if ref == "" {
 		ref = "HEAD"
@@ -329,13 +336,25 @@ func (e *Engine) Show(ctx context.Context, ref, path string) (*Blob, error) {
 	}
 
 	target := ref + ":" + path
-	res, err := e.git.Run(ctx, e.path, "cat-file", "-p", target)
+	// -s reads the object header only, so this costs nothing on a large file
+	// and doubles as the existence check.
+	sizeRes, err := e.git.Run(ctx, e.path, "cat-file", "-s", target)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, target)
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(sizeRes.Stdout), 10, 64)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, target)
 	}
 
-	content := res.Stdout
-	blob := &Blob{Path: path, Ref: ref, Size: int64(len(content))}
+	blob := &Blob{Path: path, Ref: ref, Size: size}
+
+	// One byte past the cap, so a file sitting exactly on it is not mislabelled
+	// as truncated.
+	content, err := e.readCapped(ctx, target, MaxBlobBytes+1)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, target)
+	}
 
 	if isBinary(content) {
 		blob.Binary = true
@@ -347,6 +366,45 @@ func (e *Engine) Show(ctx context.Context, ref, path string) (*Blob, error) {
 	}
 	blob.Content = content
 	return blob, nil
+}
+
+// readCapped runs `cat-file -p` and returns at most max bytes of its output.
+//
+// Reading stops as soon as the cap is reached and git is cancelled, so the cost
+// of the call is bounded by max rather than by the size of the object.
+func (e *Engine) readCapped(ctx context.Context, target string, max int64) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	var runErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runErr = e.git.RunPipe(ctx, gitcmd.Pipe{
+			Dir:    e.path,
+			Args:   []string{"cat-file", "-p", target},
+			Stdout: pw,
+			Stderr: io.Discard,
+		})
+		pw.Close()
+	}()
+
+	var buf strings.Builder
+	_, copyErr := io.Copy(&buf, io.LimitReader(pr, max))
+	cancel()
+	pr.Close()
+	<-done
+
+	if copyErr != nil {
+		return "", copyErr
+	}
+	// A cancelled git is how a capped read ends, so its status only matters
+	// when nothing arrived.
+	if runErr != nil && buf.Len() == 0 {
+		return "", runErr
+	}
+	return buf.String(), nil
 }
 
 // DiffFile summarizes one changed file.
