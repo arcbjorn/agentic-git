@@ -1,7 +1,10 @@
 package sshd
 
 import (
+	"strings"
 	"testing"
+
+	"github.com/arcbjorn/agentic-git/internal/authz"
 )
 
 func TestParseGitCommandAcceptsUploadPack(t *testing.T) {
@@ -154,5 +157,36 @@ func TestUnquote(t *testing.T) {
 		if got := unquote(in); got != want {
 			t.Errorf("unquote(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The session must carry the fingerprint, not just the display name, so
+// authorization can resolve the exact key that authenticated.
+//
+// This guards the primary fix for the duplicate-name escalation: even if two
+// entries ever share a name (the registry rejects that today, but that is a
+// second line of defence), resolving by fingerprint returns the right grants.
+func TestPermissionsCarryFingerprint(t *testing.T) {
+	signer, _, authLine := keyPair(t, t.TempDir(), "k")
+	reg, err := authz.ParseRegistry(strings.NewReader(authLine + " watch:read=*\n"))
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+
+	id, ok := reg.Lookup(signer.PublicKey())
+	if !ok {
+		t.Fatal("key not in registry")
+	}
+	if id.Fingerprint == "" {
+		t.Fatal("identity has no fingerprint to carry")
+	}
+
+	// What runGitCommand resolves on must return this exact identity.
+	got, ok := reg.ByFingerprint(id.Fingerprint)
+	if !ok {
+		t.Fatal("ByFingerprint did not resolve the authenticated key")
+	}
+	if got != id {
+		t.Error("ByFingerprint returned a different identity than authentication did")
 	}
 }

@@ -181,3 +181,71 @@ func TestMultipleIdentities(t *testing.T) {
 		t.Fatalf("Identities() not sorted: %v", got)
 	}
 }
+
+// Two keys sharing an identity name make every log line and audit record
+// ambiguous about which key acted, so the file is rejected at load. Before this
+// check, authorization also resolved by name and handed one key the other's
+// grants -- see TestAuthorizationResolvesByFingerprint in the sshd package.
+func TestDuplicateIdentityNameIsRejected(t *testing.T) {
+	_, k1 := newKey(t)
+	_, k2 := newKey(t)
+
+	_, err := ParseRegistry(strings.NewReader(
+		k1 + " worker:write=secret\n" + k2 + " worker:read=public\n"))
+	if err == nil {
+		t.Fatal("two keys sharing an identity name must be refused")
+	}
+	if !strings.Contains(err.Error(), "already used by another key") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// Distinct names remain fine, and each keeps its own grants.
+func TestDistinctNamesKeepTheirOwnGrants(t *testing.T) {
+	pub1, k1 := newKey(t)
+	pub2, k2 := newKey(t)
+	fp1 := ssh.FingerprintSHA256(pub1)
+	fp2 := ssh.FingerprintSHA256(pub2)
+
+	reg, err := ParseRegistry(strings.NewReader(
+		k1 + " highpriv:write=secret\n" + k2 + " lowpriv:read=public\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	high, ok := reg.ByFingerprint(fp1)
+	if !ok {
+		t.Fatal("highpriv not found by fingerprint")
+	}
+	if high.Can("secret") != Write {
+		t.Errorf("highpriv secret = %v, want write", high.Can("secret"))
+	}
+	if high.Can("public") != None {
+		t.Errorf("highpriv leaked access to public: %v", high.Can("public"))
+	}
+
+	low, ok := reg.ByFingerprint(fp2)
+	if !ok {
+		t.Fatal("lowpriv not found by fingerprint")
+	}
+	if low.Can("public") != Read {
+		t.Errorf("lowpriv public = %v, want read", low.Can("public"))
+	}
+	if low.Can("secret") != None {
+		t.Errorf("lowpriv leaked access to secret: %v", low.Can("secret"))
+	}
+}
+
+func TestByFingerprintRejectsUnknown(t *testing.T) {
+	_, k1 := newKey(t)
+	reg, err := ParseRegistry(strings.NewReader(k1 + " watch:read=*\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if _, ok := reg.ByFingerprint("SHA256:nonexistent"); ok {
+		t.Error("an unknown fingerprint must not resolve")
+	}
+	if _, ok := reg.ByFingerprint(""); ok {
+		t.Error("an empty fingerprint must not resolve")
+	}
+}

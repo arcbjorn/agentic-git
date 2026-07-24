@@ -5,7 +5,10 @@
 #
 #   <keytype> <key> <name>:read=<repos>,write=<repos>
 #
-# - <name> is what appears in the logs for every request that key makes.
+# - <name> is what appears in the logs for every request that key makes. It must
+#   be unique across this file: two keys sharing a name is refused at startup,
+#   because an audit entry naming "worker" has to identify exactly one key.
+#   Grants are resolved from the key itself, never from the name.
 # - read=*  grants read on every repository.
 # - write=  allows pushes. It is necessary but not always sufficient: a push to
 #           a native repo (one with no upstream) needs only this grant, while a

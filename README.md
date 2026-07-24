@@ -340,6 +340,11 @@ between a backup and the belief in one.
 - **Identity is the credential, not the username.** Over SSH the username is
   ignored and the offered public key selects the identity; over HTTP it is the
   token. An unlisted key or unknown token is rejected.
+- **Authorization resolves on the key, not the name.** A session's grants come
+  from the fingerprint the handshake proved, so a name can never stand in for a
+  credential. Identity names must also be unique — two keys sharing one is
+  refused at startup, since an audit record naming `worker` has to mean exactly
+  one key.
 - **Repositories are opaque unless granted.** An unauthorized repo and a
   nonexistent one produce the same "not found", so probing cannot enumerate
   what exists. This holds on both transports.

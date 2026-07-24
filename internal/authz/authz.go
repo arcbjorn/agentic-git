@@ -113,6 +113,20 @@ func (r *Registry) Lookup(key ssh.PublicKey) (*Identity, bool) {
 	return id, ok
 }
 
+// ByFingerprint returns the identity for a key fingerprint.
+//
+// Authorization must resolve an authenticated session through this rather than
+// by identity name: names are not unique, so a name lookup returns whichever
+// entry appears first in the file and can hand one key another key's grants.
+// The fingerprint is what authentication actually proved.
+func (r *Registry) ByFingerprint(fp string) (*Identity, bool) {
+	if r == nil || fp == "" {
+		return nil, false
+	}
+	id, ok := r.byFingerprint[fp]
+	return id, ok
+}
+
 // Identities returns every configured identity, sorted by name.
 func (r *Registry) Identities() []*Identity {
 	out := make([]*Identity, 0, len(r.byFingerprint))
@@ -141,6 +155,10 @@ func ParseRegistry(r io.Reader) (*Registry, error) {
 	// Keys are long; the default 64KiB token size is ample but be explicit.
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
+	// Tracks identity names already claimed, so a duplicate is a load error
+	// rather than an ambiguous audit trail.
+	names := map[string]bool{}
+
 	line := 0
 	for sc.Scan() {
 		line++
@@ -167,6 +185,15 @@ func ParseRegistry(r io.Reader) (*Registry, error) {
 		if prev, exists := reg.byFingerprint[id.Fingerprint]; exists {
 			return nil, fmt.Errorf("line %d: key already authorized for identity %q", line, prev.Name)
 		}
+		// So would a duplicate name. Authorization resolves on the fingerprint,
+		// so this is not what keeps grants correct -- but two keys sharing a
+		// name make the logs and the audit log ambiguous about which key acted,
+		// and an operator reading "worker pushed" could not tell them apart.
+		// Reject it at load rather than serving an unattributable trail.
+		if _, exists := names[id.Name]; exists {
+			return nil, fmt.Errorf("line %d: identity name %q is already used by another key; names must be unique", line, id.Name)
+		}
+		names[id.Name] = true
 		reg.byFingerprint[id.Fingerprint] = id
 	}
 	if err := sc.Err(); err != nil {

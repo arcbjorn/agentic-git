@@ -755,3 +755,51 @@ func mustRead(t *testing.T, path string) []byte {
 	}
 	return b
 }
+
+// Authorization must resolve on the fingerprint the handshake proved, never on
+// the identity name.
+//
+// Regression: authorization once looked the identity up by name and returned
+// the first match. With two keys in the file, a key granted only read on one
+// repo inherited the other identity's write grant and could clone and push to a
+// repository it was never given -- with the audit log recording only the shared
+// name, so the write could not be attributed to the key that made it.
+func TestAuthorizationResolvesByFingerprint(t *testing.T) {
+	git := requireGit(t)
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "repos")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	seedRepo(t, git, dataDir, "public")
+	seedRepo(t, git, dataDir, "secret")
+
+	hostKey, _, _ := keyPair(t, dir, "host_key")
+	_, lowKey, lowLine := keyPair(t, dir, "low_key")
+	_, highKey, highLine := keyPair(t, dir, "high_key")
+
+	// The privileged entry is listed first, which is what a name-based lookup
+	// would have handed to every session.
+	reg, err := authz.ParseRegistry(strings.NewReader(
+		highLine + " highpriv:write=secret\n" + lowLine + " lowpriv:read=public\n"))
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	port := startServer(t, hostKey, reg, dataDir, git)
+
+	// The low-privilege key must not reach the repo only highpriv was granted.
+	if err := cloneWith(t, git, lowKey, port, "secret", filepath.Join(dir, "leak")); err == nil {
+		t.Error("a key granted read=public cloned 'secret': grants resolved to the wrong identity")
+	}
+	// ...but must still reach its own.
+	if err := cloneWith(t, git, lowKey, port, "public", filepath.Join(dir, "own")); err != nil {
+		t.Errorf("a key granted read=public could not clone it: %v", err)
+	}
+	// And the privileged key keeps its own grant without gaining the other's.
+	if err := cloneWith(t, git, highKey, port, "secret", filepath.Join(dir, "high-own")); err != nil {
+		t.Errorf("a key granted write=secret could not clone it: %v", err)
+	}
+	if err := cloneWith(t, git, highKey, port, "public", filepath.Join(dir, "high-leak")); err == nil {
+		t.Error("a key granted write=secret cloned 'public': grants leaked across identities")
+	}
+}

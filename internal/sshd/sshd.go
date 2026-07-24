@@ -83,6 +83,16 @@ type Config struct {
 	HandshakeTimeout time.Duration
 }
 
+// authenticated is what the handshake proved about a peer.
+//
+// The fingerprint is the authorization key: it is unique per authorized_keys
+// entry, whereas identity names are not, so resolving grants by name can hand
+// one key another key's access. The name exists for logs and audit records.
+type authenticated struct {
+	name        string
+	fingerprint string
+}
+
 // Server serves git-upload-pack over SSH.
 type Server struct {
 	cfg      Config
@@ -153,10 +163,18 @@ func (s *Server) serverConfig() *ssh.ServerConfig {
 			s.log.Info("authenticated",
 				"identity", id.Name,
 				"remote", conn.RemoteAddr().String())
-			// Carry the identity name through to the session. Extensions is
-			// the supported channel for this and is not attacker-controlled.
+			// Carry both through to the session. Extensions is the supported
+			// channel for this and is not attacker-controlled.
+			//
+			// The fingerprint is what authorization resolves on: identity names
+			// are not required to be unique, so looking one up by name returns
+			// whichever entry comes first and would hand this key another
+			// key's grants. The name is kept for logs only.
 			return &ssh.Permissions{
-				Extensions: map[string]string{"identity": id.Name},
+				Extensions: map[string]string{
+					"identity":    id.Name,
+					"fingerprint": id.Fingerprint,
+				},
 			}, nil
 		},
 		// The SSH username is ignored for authorization: identity comes from
@@ -267,7 +285,10 @@ func (s *Server) handleConn(ctx context.Context, nConn net.Conn, sshCfg *ssh.Ser
 	// Clear the deadline: a legitimate clone of a large repo takes time.
 	_ = nConn.SetDeadline(time.Time{})
 
-	identity := sConn.Permissions.Extensions["identity"]
+	peer := authenticated{
+		name:        sConn.Permissions.Extensions["identity"],
+		fingerprint: sConn.Permissions.Extensions["fingerprint"],
+	}
 	go ssh.DiscardRequests(reqs)
 
 	for newChan := range chans {
@@ -277,10 +298,10 @@ func (s *Server) handleConn(ctx context.Context, nConn net.Conn, sshCfg *ssh.Ser
 		}
 		ch, chReqs, err := newChan.Accept()
 		if err != nil {
-			s.log.Debug("channel accept failed", "identity", identity, "err", err)
+			s.log.Debug("channel accept failed", "identity", peer.name, "err", err)
 			return
 		}
-		s.handleSession(ctx, ch, chReqs, identity, nConn.RemoteAddr().String())
+		s.handleSession(ctx, ch, chReqs, peer, nConn.RemoteAddr().String())
 	}
 }
 
@@ -289,7 +310,7 @@ func (s *Server) handleConn(ctx context.Context, nConn net.Conn, sshCfg *ssh.Ser
 // Only "exec" is honoured. A "shell" request — what a human typing `ssh host`
 // sends — is refused, so these credentials cannot be used for interactive
 // access to the host even if the service user were misconfigured.
-func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request, identity, remote string) {
+func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request, peer authenticated, remote string) {
 	defer ch.Close()
 
 	// Protocol version requested by the client, if any. It arrives as an env
@@ -308,7 +329,7 @@ func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan 
 	for req := range reqs {
 		preamble++
 		if preamble > maxPreamble {
-			s.log.Warn("too many requests before exec", "identity", identity, "remote", remote)
+			s.log.Warn("too many requests before exec", "identity", peer.name, "remote", remote)
 			if req.WantReply {
 				_ = req.Reply(false, nil)
 			}
@@ -326,7 +347,7 @@ func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan 
 				return
 			}
 			_ = req.Reply(true, nil)
-			status := s.runGitCommand(ctx, ch, identity, remote, cmd, protocol)
+			status := s.runGitCommand(ctx, ch, peer, remote, cmd, protocol)
 			sendExitStatus(ch, status)
 			return
 
@@ -343,7 +364,7 @@ func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan 
 
 		case "shell":
 			_ = req.Reply(false, nil)
-			s.log.Warn("rejected shell request", "identity", identity)
+			s.log.Warn("rejected shell request", "identity", peer.name)
 			s.fail(ch, "interactive shell is not available")
 			sendExitStatus(ch, 1)
 			return
@@ -359,23 +380,29 @@ func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan 
 
 // runGitCommand authorizes and executes a git service request, returning the
 // exit status to report to the client.
-func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, remote, cmd, protocol string) int {
+func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, peer authenticated, remote, cmd, protocol string) int {
 	service, repoArg, err := parseGitCommand(cmd)
 	if err != nil {
-		s.log.Warn("rejected command", "identity", identity, "cmd", cmd, "err", err)
+		s.log.Warn("rejected command", "identity", peer.name, "cmd", cmd, "err", err)
 		s.fail(ch, err.Error())
 		return 1
 	}
 
 	name, err := repoNameFromArg(repoArg)
 	if err != nil {
-		s.log.Warn("rejected repo path", "identity", identity, "arg", repoArg, "err", err)
+		s.log.Warn("rejected repo path", "identity", peer.name, "arg", repoArg, "err", err)
 		s.fail(ch, "invalid repository")
 		return 1
 	}
 
-	id := s.lookupIdentity(identity)
-	if id == nil {
+	// Resolve on the fingerprint the handshake proved, never on the identity
+	// name. Names are not unique across authorized_keys entries, so a name
+	// lookup returns whichever line comes first and would grant this key
+	// another key's access -- in either direction, silently.
+	id, ok := s.cfg.Registry.ByFingerprint(peer.fingerprint)
+	if !ok {
+		s.log.Warn("no identity for authenticated key",
+			"identity", peer.name, "fingerprint", peer.fingerprint)
 		s.fail(ch, "unknown identity")
 		return 1
 	}
@@ -384,7 +411,7 @@ func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, re
 	if access < authz.Read {
 		// Deliberately identical to the not-found message below: an
 		// unauthorized client should not learn which repositories exist.
-		s.log.Warn("denied", "identity", identity, "repo", name, "service", service)
+		s.log.Warn("denied", "identity", peer.name, "repo", name, "service", service)
 		s.fail(ch, "repository not found")
 		return 1
 	}
@@ -397,12 +424,12 @@ func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, re
 		// mirrors, whose authority lives upstream, from being diverged by a
 		// write. It does not apply here.
 		if !s.cfg.AllowPush && !s.native(name) {
-			s.log.Warn("push refused: server is read-only", "identity", identity, "repo", name)
+			s.log.Warn("push refused: server is read-only", "identity", peer.name, "repo", name)
 			s.fail(ch, "this server is read-only for mirrors; push is not enabled")
 			return 1
 		}
 		if access < authz.Write {
-			s.log.Warn("push denied: no write grant", "identity", identity, "repo", name)
+			s.log.Warn("push denied: no write grant", "identity", peer.name, "repo", name)
 			s.fail(ch, "you do not have write access to this repository")
 			return 1
 		}
@@ -410,23 +437,23 @@ func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, re
 
 	path, err := s.resolveRepo(name)
 	if err != nil {
-		s.log.Warn("repo unavailable", "identity", identity, "repo", name, "err", err)
+		s.log.Warn("repo unavailable", "identity", peer.name, "repo", name, "err", err)
 		s.fail(ch, "repository not found")
 		return 1
 	}
 
 	if service == "git-receive-pack" {
-		s.log.Info("receive-pack", "identity", identity, "repo", name)
-		if err := s.receivePack(ctx, ch, identity, name, path, remote); err != nil {
-			s.log.Error("receive-pack failed", "identity", identity, "repo", name, "err", err)
+		s.log.Info("receive-pack", "identity", peer.name, "repo", name)
+		if err := s.receivePack(ctx, ch, peer.name, name, path, remote); err != nil {
+			s.log.Error("receive-pack failed", "identity", peer.name, "repo", name, "err", err)
 			return 1
 		}
 		return 0
 	}
 
-	s.log.Info("upload-pack", "identity", identity, "repo", name, "access", access.String())
+	s.log.Info("upload-pack", "identity", peer.name, "repo", name, "access", access.String())
 	if err := s.uploadPack(ctx, ch, path, protocol); err != nil {
-		s.log.Error("upload-pack failed", "identity", identity, "repo", name, "err", err)
+		s.log.Error("upload-pack failed", "identity", peer.name, "repo", name, "err", err)
 		return 1
 	}
 	return 0
@@ -435,15 +462,6 @@ func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, re
 // native reports whether a repo accepts writes without AllowPush.
 func (s *Server) native(repo string) bool {
 	return s.cfg.IsNative != nil && s.cfg.IsNative(repo)
-}
-
-func (s *Server) lookupIdentity(name string) *authz.Identity {
-	for _, id := range s.cfg.Registry.Identities() {
-		if id.Name == name {
-			return id
-		}
-	}
-	return nil
 }
 
 // resolveRepo maps a validated repo name to its path and confirms the result is
