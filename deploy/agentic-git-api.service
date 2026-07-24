@@ -1,0 +1,52 @@
+# JSON read API over HTTP.
+#
+# Binds the Tailscale address like the SSH server. There is no TLS here on
+# purpose: terminating it belongs to the network layer, and a half-configured
+# TLS listener is worse than an honest plaintext one on a trusted interface.
+# Set AGENTIC_GIT_API_ADDR in /etc/agentic-git/api.env.
+
+[Unit]
+Description=agentic-git JSON read API
+Documentation=https://github.com/arcbjorn/agentic-git
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentic-git
+Group=agentic-git
+
+# AGENTIC_GIT_API_ADDR=100.x.y.z:2224
+EnvironmentFile=/etc/agentic-git/api.env
+
+ExecStart=/usr/local/bin/agentic-git api \
+    -config /etc/agentic-git/repos.toml \
+    -tokens /etc/agentic-git/tokens \
+    -state /var/lib/agentic-git/state.json \
+    -addr ${AGENTIC_GIT_API_ADDR} \
+    -json
+
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# The API only reads. Unlike the SSH unit there is no push mode to enable, so
+# this stays read-only unconditionally.
+ReadOnlyPaths=/var/lib/agentic-git
+
+[Install]
+WantedBy=multi-user.target
