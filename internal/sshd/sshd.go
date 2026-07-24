@@ -1,0 +1,536 @@
+// Package sshd serves git repositories over SSH.
+//
+// Two services are reachable and nothing else: git-upload-pack (fetch) and,
+// when explicitly enabled, git-receive-pack (push). Shell requests and every
+// other command are refused.
+//
+// The request path is:
+//
+//	public key -> authz.Identity -> repo name -> permission check -> git service
+//
+// Each step can only narrow what happens. The repository name is validated
+// against the same rules the config uses, then resolved against the data dir,
+// then checked to be inside it — path traversal is rejected three times over
+// because this is the one input that arrives from a remote client.
+//
+// Writes require two independent conditions: Config.AllowPush must be set on
+// the server, and the identity must hold a write grant for that repository.
+// Enabling pushes also requires an audit log, so an accepted write is always
+// attributable — New refuses the configuration otherwise.
+package sshd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/arcbjorn/agentic-git/internal/audit"
+	"github.com/arcbjorn/agentic-git/internal/authz"
+	"github.com/arcbjorn/agentic-git/internal/config"
+	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+)
+
+// Config configures the SSH server.
+type Config struct {
+	// Addr is the listen address, e.g. "100.64.0.1:2223". Binding to the
+	// Tailscale address keeps this off the public interface entirely.
+	Addr string
+	// HostKey is the server's private host key.
+	HostKey ssh.Signer
+	// Registry maps public keys to identities.
+	Registry *authz.Registry
+	// DataDir is the directory holding <name>.git mirrors.
+	DataDir string
+	// Git runs the upload-pack process.
+	Git *gitcmd.Runner
+	// Logger receives connection and authorization events.
+	Logger *slog.Logger
+	// AllowPush enables git-receive-pack. It defaults to false so that serving
+	// is read-only unless writes are turned on deliberately; an identity's
+	// write grant alone is not enough.
+	AllowPush bool
+	// Audit records accepted ref updates. Required when AllowPush is set: a
+	// write nobody recorded is the thing this phase exists to prevent.
+	Audit *audit.Log
+	// HandshakeTimeout bounds how long an unauthenticated connection may sit
+	// before completing its handshake. Without it, idle sockets accumulate.
+	HandshakeTimeout time.Duration
+}
+
+// Server serves git-upload-pack over SSH.
+type Server struct {
+	cfg      Config
+	log      *slog.Logger
+	listener net.Listener
+
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+const defaultHandshakeTimeout = 30 * time.Second
+
+// New validates the configuration and returns a Server.
+func New(cfg Config) (*Server, error) {
+	if cfg.HostKey == nil {
+		return nil, errors.New("sshd: host key is required")
+	}
+	if cfg.Registry == nil {
+		return nil, errors.New("sshd: key registry is required")
+	}
+	if cfg.DataDir == "" {
+		return nil, errors.New("sshd: data dir is required")
+	}
+	if cfg.Git == nil {
+		cfg.Git = &gitcmd.Runner{}
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.HandshakeTimeout == 0 {
+		cfg.HandshakeTimeout = defaultHandshakeTimeout
+	}
+	// Refuse to serve writes with no audit log rather than quietly accepting
+	// unrecorded pushes.
+	if cfg.AllowPush && cfg.Audit == nil {
+		return nil, errors.New("sshd: AllowPush requires an audit log")
+	}
+	// Resolve once so every later comparison is against a canonical path.
+	abs, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("sshd: resolve data dir: %w", err)
+	}
+	cfg.DataDir = abs
+	return &Server{cfg: cfg, log: cfg.Logger}, nil
+}
+
+// serverConfig builds the ssh.ServerConfig with public-key auth wired to the
+// registry. Password and keyboard-interactive auth are left nil, which makes
+// them unavailable rather than merely discouraged.
+func (s *Server) serverConfig() *ssh.ServerConfig {
+	cfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			id, ok := s.cfg.Registry.Lookup(key)
+			if !ok {
+				s.log.Warn("rejected unknown key",
+					"remote", conn.RemoteAddr().String(),
+					"fingerprint", ssh.FingerprintSHA256(key))
+				return nil, fmt.Errorf("unknown public key")
+			}
+			s.log.Info("authenticated",
+				"identity", id.Name,
+				"remote", conn.RemoteAddr().String())
+			// Carry the identity name through to the session. Extensions is
+			// the supported channel for this and is not attacker-controlled.
+			return &ssh.Permissions{
+				Extensions: map[string]string{"identity": id.Name},
+			}, nil
+		},
+		// The SSH username is ignored for authorization: identity comes from
+		// the key. Clients conventionally use "git".
+		ServerVersion: "SSH-2.0-agentic-git",
+	}
+	cfg.AddHostKey(s.cfg.HostKey)
+	return cfg
+}
+
+// Addr returns the address the server is listening on, useful when the
+// configured port was 0.
+func (s *Server) Addr() net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listener == nil {
+		return nil
+	}
+	return s.listener.Addr()
+}
+
+// Listen binds the configured address without serving.
+func (s *Server) Listen() error {
+	ln, err := net.Listen("tcp", s.cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("sshd: listen on %s: %w", s.cfg.Addr, err)
+	}
+	s.mu.Lock()
+	s.listener = ln
+	s.mu.Unlock()
+	return nil
+}
+
+// Serve accepts connections until ctx is cancelled or Close is called.
+func (s *Server) Serve(ctx context.Context) error {
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	if ln == nil {
+		if err := s.Listen(); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		ln = s.listener
+		s.mu.Unlock()
+	}
+
+	s.log.Info("serving git over ssh", "addr", ln.Addr().String(), "data_dir", s.cfg.DataDir)
+
+	// Unblock Accept when the caller cancels.
+	go func() {
+		<-ctx.Done()
+		s.Close()
+	}()
+
+	sshCfg := s.serverConfig()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				s.wg.Wait()
+				return nil
+			}
+			return fmt.Errorf("sshd: accept: %w", err)
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handleConn(ctx, conn, sshCfg)
+		}()
+	}
+}
+
+// Close stops the listener and waits for in-flight connections.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	ln := s.listener
+	s.mu.Unlock()
+
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
+}
+
+func (s *Server) handleConn(ctx context.Context, nConn net.Conn, sshCfg *ssh.ServerConfig) {
+	defer nConn.Close()
+
+	// Bound the handshake so an unauthenticated peer cannot hold a slot open.
+	_ = nConn.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
+
+	sConn, chans, reqs, err := ssh.NewServerConn(nConn, sshCfg)
+	if err != nil {
+		// Failed handshakes are routine (scanners, wrong keys); log at debug.
+		s.log.Debug("handshake failed", "remote", nConn.RemoteAddr().String(), "err", err)
+		return
+	}
+	defer sConn.Close()
+
+	// Clear the deadline: a legitimate clone of a large repo takes time.
+	_ = nConn.SetDeadline(time.Time{})
+
+	identity := sConn.Permissions.Extensions["identity"]
+	go ssh.DiscardRequests(reqs)
+
+	for newChan := range chans {
+		if newChan.ChannelType() != "session" {
+			_ = newChan.Reject(ssh.UnknownChannelType, "only session channels are supported")
+			continue
+		}
+		ch, chReqs, err := newChan.Accept()
+		if err != nil {
+			s.log.Debug("channel accept failed", "identity", identity, "err", err)
+			return
+		}
+		s.handleSession(ctx, ch, chReqs, identity, nConn.RemoteAddr().String())
+	}
+}
+
+// handleSession processes requests on one session channel.
+//
+// Only "exec" is honoured. A "shell" request — what a human typing `ssh host`
+// sends — is refused, so these credentials cannot be used for interactive
+// access to the host even if the service user were misconfigured.
+func (s *Server) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request, identity, remote string) {
+	defer ch.Close()
+
+	for req := range reqs {
+		switch req.Type {
+		case "exec":
+			cmd, err := parseExecPayload(req.Payload)
+			if err != nil {
+				_ = req.Reply(false, nil)
+				s.fail(ch, "malformed exec request")
+				return
+			}
+			_ = req.Reply(true, nil)
+			status := s.runGitCommand(ctx, ch, identity, remote, cmd)
+			sendExitStatus(ch, status)
+			return
+
+		case "shell":
+			_ = req.Reply(false, nil)
+			s.log.Warn("rejected shell request", "identity", identity)
+			s.fail(ch, "interactive shell is not available")
+			sendExitStatus(ch, 1)
+			return
+
+		default:
+			// pty-req, env, and friends are simply not needed here.
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		}
+	}
+}
+
+// runGitCommand authorizes and executes a git service request, returning the
+// exit status to report to the client.
+func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, remote, cmd string) int {
+	service, repoArg, err := parseGitCommand(cmd)
+	if err != nil {
+		s.log.Warn("rejected command", "identity", identity, "cmd", cmd, "err", err)
+		s.fail(ch, err.Error())
+		return 1
+	}
+
+	name, err := repoNameFromArg(repoArg)
+	if err != nil {
+		s.log.Warn("rejected repo path", "identity", identity, "arg", repoArg, "err", err)
+		s.fail(ch, "invalid repository")
+		return 1
+	}
+
+	id := s.lookupIdentity(identity)
+	if id == nil {
+		s.fail(ch, "unknown identity")
+		return 1
+	}
+
+	access := id.Can(name)
+	if access < authz.Read {
+		// Deliberately identical to the not-found message below: an
+		// unauthorized client should not learn which repositories exist.
+		s.log.Warn("denied", "identity", identity, "repo", name, "service", service)
+		s.fail(ch, "repository not found")
+		return 1
+	}
+
+	// Writes need two independent things to be true: the server must be
+	// configured to accept pushes at all, and this identity must hold a write
+	// grant on this repository. Either alone is not enough.
+	if service == "git-receive-pack" {
+		if !s.cfg.AllowPush {
+			s.log.Warn("push refused: server is read-only", "identity", identity, "repo", name)
+			s.fail(ch, "this server is read-only; push is not enabled")
+			return 1
+		}
+		if access < authz.Write {
+			s.log.Warn("push denied: no write grant", "identity", identity, "repo", name)
+			s.fail(ch, "you do not have write access to this repository")
+			return 1
+		}
+	}
+
+	path, err := s.resolveRepo(name)
+	if err != nil {
+		s.log.Warn("repo unavailable", "identity", identity, "repo", name, "err", err)
+		s.fail(ch, "repository not found")
+		return 1
+	}
+
+	if service == "git-receive-pack" {
+		s.log.Info("receive-pack", "identity", identity, "repo", name)
+		if err := s.receivePack(ctx, ch, identity, name, path, remote); err != nil {
+			s.log.Error("receive-pack failed", "identity", identity, "repo", name, "err", err)
+			return 1
+		}
+		return 0
+	}
+
+	s.log.Info("upload-pack", "identity", identity, "repo", name, "access", access.String())
+	if err := s.uploadPack(ctx, ch, path); err != nil {
+		s.log.Error("upload-pack failed", "identity", identity, "repo", name, "err", err)
+		return 1
+	}
+	return 0
+}
+
+func (s *Server) lookupIdentity(name string) *authz.Identity {
+	for _, id := range s.cfg.Registry.Identities() {
+		if id.Name == name {
+			return id
+		}
+	}
+	return nil
+}
+
+// resolveRepo maps a validated repo name to its path and confirms the result is
+// inside the data dir.
+//
+// The name is already validated, so this is defence in depth: if validation
+// ever regresses, the containment check still holds.
+func (s *Server) resolveRepo(name string) (string, error) {
+	path := filepath.Join(s.cfg.DataDir, name+".git")
+
+	resolved, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve: %w", err)
+	}
+	// Compare against DataDir + separator so "/data-evil" cannot pass a naive
+	// prefix test against "/data".
+	if resolved != s.cfg.DataDir && !strings.HasPrefix(resolved, s.cfg.DataDir+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes the data directory")
+	}
+	if _, err := os.Stat(filepath.Join(resolved, "HEAD")); err != nil {
+		return "", fmt.Errorf("not a repository")
+	}
+	return resolved, nil
+}
+
+// uploadPack streams git-upload-pack between the client and the repository.
+func (s *Server) uploadPack(ctx context.Context, ch ssh.Channel, path string) error {
+	// No --stateless-rpc: that flag is for the HTTP transport, where each
+	// request is a separate invocation. Over SSH this is one long-lived
+	// bidirectional conversation, which is upload-pack's default mode.
+	return s.cfg.Git.RunPipe(ctx, gitcmd.Pipe{
+		Dir:    "",
+		Args:   []string{"upload-pack", "--", path},
+		Stdin:  ch,
+		Stdout: ch,
+		Stderr: ch.Stderr(),
+	})
+}
+
+// fail writes a message to the client's stderr in a form git surfaces to users.
+func (s *Server) fail(ch ssh.Channel, msg string) {
+	fmt.Fprintf(ch.Stderr(), "agentic-git: %s\n", msg)
+}
+
+// parseExecPayload extracts the command from an SSH exec request. The payload
+// is a length-prefixed string per RFC 4254 §6.5.
+func parseExecPayload(payload []byte) (string, error) {
+	if len(payload) < 4 {
+		return "", errors.New("payload too short")
+	}
+	n := int(payload[0])<<24 | int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
+	if n < 0 || 4+n > len(payload) {
+		return "", errors.New("declared length exceeds payload")
+	}
+	return string(payload[4 : 4+n]), nil
+}
+
+// ErrUnsupportedService reports a command that is not a permitted git service.
+var ErrUnsupportedService = errors.New("only git-upload-pack and git-receive-pack are supported")
+
+// parseGitCommand splits a git service invocation into service and repo path.
+//
+// Accepted, and nothing else:
+//
+//	git-upload-pack '/repo.git'   / git upload-pack '/repo.git'
+//	git-receive-pack '/repo.git'  / git receive-pack '/repo.git'
+//
+// Parsing receive-pack here does not mean it will run: the caller still
+// requires both Config.AllowPush and a write grant for the identity. Keeping
+// parsing separate from authorization means the refusal is one obvious check
+// rather than a property of string matching.
+func parseGitCommand(cmd string) (service, repo string, err error) {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return "", "", errors.New("empty command")
+	}
+
+	var rest string
+	switch {
+	case strings.HasPrefix(cmd, "git-upload-pack "):
+		service = "git-upload-pack"
+		rest = strings.TrimPrefix(cmd, "git-upload-pack ")
+	case strings.HasPrefix(cmd, "git upload-pack "):
+		service = "git-upload-pack"
+		rest = strings.TrimPrefix(cmd, "git upload-pack ")
+	case strings.HasPrefix(cmd, "git-receive-pack "):
+		service = "git-receive-pack"
+		rest = strings.TrimPrefix(cmd, "git-receive-pack ")
+	case strings.HasPrefix(cmd, "git receive-pack "):
+		service = "git-receive-pack"
+		rest = strings.TrimPrefix(cmd, "git receive-pack ")
+	default:
+		return "", "", ErrUnsupportedService
+	}
+
+	repo = unquote(strings.TrimSpace(rest))
+	if repo == "" {
+		return "", "", errors.New("no repository given")
+	}
+	return service, repo, nil
+}
+
+// repoNameFromArg turns the client's path argument into a validated repo name.
+//
+// Clients send forms like '/odin.git', 'odin.git', or '~/odin.git'. Everything
+// but the final component is discarded, then the name is validated with the
+// same rules the config file uses.
+func repoNameFromArg(arg string) (string, error) {
+	name := strings.TrimSpace(arg)
+	name = strings.TrimPrefix(name, "~")
+	name = strings.TrimPrefix(name, "/")
+	name = strings.TrimSuffix(name, "/")
+	name = strings.TrimSuffix(name, ".git")
+
+	// Reject rather than sanitize: a client sending a path separator is not
+	// making a request this server should try to interpret.
+	if strings.ContainsAny(name, "/\\") {
+		return "", fmt.Errorf("repository must be a bare name")
+	}
+	if err := config.ValidateName(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// unquote strips one layer of surrounding single or double quotes, which git
+// adds around the repository path.
+func unquote(s string) string {
+	if len(s) >= 2 {
+		if (s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"') {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+// sendExitStatus reports the command's exit code, which git clients read to
+// decide whether the operation succeeded.
+func sendExitStatus(ch ssh.Channel, status int) {
+	payload := []byte{
+		byte(status >> 24), byte(status >> 16), byte(status >> 8), byte(status),
+	}
+	_, _ = ch.SendRequest("exit-status", false, payload)
+}
+
+// LoadHostKey reads a private host key from disk.
+func LoadHostKey(path string) (ssh.Signer, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read host key: %w", err)
+	}
+	signer, err := ssh.ParsePrivateKey(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse host key: %w", err)
+	}
+	return signer, nil
+}
