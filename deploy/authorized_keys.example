@@ -6,16 +6,22 @@
 #   <keytype> <key> <name>:read=<repos>,write=<repos>
 #
 # - <name> is what appears in the logs for every request that key makes.
-# - read=*  grants read on every mirrored repository.
-# - write=  is parsed and enforced by the authorization layer, but this phase
-#           does not serve receive-pack at all, so pushes are refused
-#           regardless. Grant it now only if you want the ACL ready.
+# - read=*  grants read on every repository.
+# - write=  allows pushes. It is necessary but not always sufficient: a push to
+#           a native repo (one with no upstream) needs only this grant, while a
+#           push to a mirror additionally needs -allow-push on the server,
+#           because writing to a mirror diverges it from its upstream.
 # - A repository not listed is invisible, not read-only: an unauthorized clone
 #   is refused with the same "not found" a missing repo gets, so a client
 #   cannot enumerate what exists.
 #
 # Generate a key per agent, never share one:
 #   ssh-keygen -t ed25519 -N '' -C '' -f ~/.ssh/agentic-git-watch
+#
+# -C '' matters: the comment field is where the grant goes, so ssh-keygen's
+# default "user@host" comment must be replaced rather than left in place. A line
+# carrying both is rejected at startup ("identity name must not contain
+# whitespace") rather than being silently misparsed.
 #
 # Then add its public key here with a scope.
 
@@ -27,3 +33,10 @@
 
 # ArgoCD or another deploy client that only needs the infra repo.
 # ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...  argocd:read=infra
+
+# An agent that owns a native repo: write= is all it needs, since a repo with no
+# upstream accepts pushes without -allow-push.
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...  worker:write=scratch
+
+# Read and write can be combined; write does not imply read on other repos.
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...  deployer:read=*,write=scratch

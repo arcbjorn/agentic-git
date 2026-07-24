@@ -1,6 +1,16 @@
-# agentic-git API tokens. Copy to /etc/agentic-git/tokens.
+# agentic-git tokens. Copy to /etc/agentic-git/tokens.
 #
-#   <sha256-hex>  <name>:read=<repos>
+#   <sha256-hex>  <name>:read=<repos>,write=<repos>
+#
+# These authenticate two services: the JSON read API, and git over smart HTTP
+# (`agentic-git http`), which is how a client without an SSH key clones and
+# pushes. A write= grant therefore matters here, exactly as it does in
+# authorized_keys — a token with write= on a native repo can push to it.
+#
+# Over HTTP the token goes in the password half of Basic auth, which is what a
+# https://user:TOKEN@host/repo.git URL produces:
+#
+#   git clone http://git:$TOKEN@<host>:2225/scratch.git
 #
 # The token itself is NEVER stored here — only its SHA-256 digest. A leaked
 # copy of this file is therefore not a set of working credentials. The grant
@@ -24,3 +34,7 @@
 
 # An agent scoped to one repository.
 # 9f2c...  builder:read=odin
+
+# An agent that pushes to a native repo over HTTP.
+#   agentic-git token worker:write=scratch
+# 4b7d...  worker:write=scratch

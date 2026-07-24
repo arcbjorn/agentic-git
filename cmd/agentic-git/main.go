@@ -50,7 +50,7 @@ Usage:
   agentic-git audit  [-audit FILE] [-json] [-repo NAME] [-kind KIND]
   agentic-git api    [-config FILE] [-tokens FILE] [-addr ADDR]
   agentic-git http   [-config FILE] [-tokens FILE] [-addr ADDR] [-allow-push] [-max-request N]
-  agentic-git token  NAME:read=REPOS
+  agentic-git token  NAME:read=REPOS[,write=REPOS]
   agentic-git keygen [-host-key FILE]
 
 Run a subcommand with -h for its flags.
@@ -766,6 +766,9 @@ func cmdHTTP(ctx context.Context, args []string) error {
 
 // cmdToken mints a bearer token and prints the line to add to the token file.
 //
+// The token authenticates both the JSON read API and git over smart HTTP, so a
+// write grant here is meaningful: it is what lets a keyless client push.
+//
 // The plaintext is shown once and never stored: the file keeps only the digest,
 // so a leaked token file is not a set of working credentials.
 func cmdToken(args []string) error {
@@ -774,7 +777,7 @@ func cmdToken(args []string) error {
 
 	grant := strings.Join(fs.Args(), " ")
 	if grant == "" {
-		return fmt.Errorf("usage: agentic-git token NAME:read=REPOS  (e.g. watch:read=*)")
+		return fmt.Errorf("usage: agentic-git token NAME:read=REPOS[,write=REPOS]  (e.g. watch:read=* or worker:write=scratch)")
 	}
 	// Validate before minting so a typo does not produce a token that silently
 	// grants nothing.
