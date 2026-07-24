@@ -371,3 +371,140 @@ func TestUnknownTokenRejected(t *testing.T) {
 		t.Errorf("status = %d, want 401", resp.StatusCode)
 	}
 }
+
+// Git has requested protocol v2 by default since 2.26. Dropping the
+// Git-Protocol header silently downgrades every client to v0, where a fetch
+// must receive the server's entire ref advertisement first.
+func TestProtocolV2IsNegotiated(t *testing.T) {
+	git := requireGit(t)
+	dataDir := t.TempDir()
+	seedRepo(t, git, dataDir, "demo")
+	tokens, token := tokenFor(t, "reader:read=demo")
+
+	ts, _ := testEnv(t, Config{DataDir: dataDir, Tokens: tokens, Git: git})
+
+	req, err := http.NewRequest("GET", ts.URL+"/demo.git/info/refs?service=git-upload-pack", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Git-Protocol", "version=2")
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if !strings.Contains(string(body), "version 2") {
+		t.Errorf("v2 was requested but not advertised: %q", string(body[:min(80, len(body))]))
+	}
+}
+
+// Without the header the server must stay on v0, rather than upgrading a client
+// that did not ask for it.
+func TestWithoutHeaderProtocolStaysV0(t *testing.T) {
+	git := requireGit(t)
+	dataDir := t.TempDir()
+	seedRepo(t, git, dataDir, "demo")
+	tokens, token := tokenFor(t, "reader:read=demo")
+
+	ts, _ := testEnv(t, Config{DataDir: dataDir, Tokens: tokens, Git: git})
+
+	req, err := http.NewRequest("GET", ts.URL+"/demo.git/info/refs?service=git-upload-pack", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if strings.Contains(string(body), "version 2") {
+		t.Error("server upgraded a client that did not request v2")
+	}
+}
+
+// git-http-backend validates the RPC content type, and so does this. It is also
+// a cheap CSRF defence: a browser form cannot send application/x-git-*-request,
+// so a cross-origin POST cannot reach the git RPC with cached credentials.
+func TestWrongContentTypeRejected(t *testing.T) {
+	git := requireGit(t)
+	dataDir := t.TempDir()
+	seedRepo(t, git, dataDir, "demo")
+	tokens, token := tokenFor(t, "reader:read=demo")
+
+	ts, _ := testEnv(t, Config{DataDir: dataDir, Tokens: tokens, Git: git})
+
+	post := func(contentType string) int {
+		req, err := http.NewRequest("POST", ts.URL+"/demo.git/git-upload-pack",
+			strings.NewReader("0000"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", contentType)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+
+	if got := post("text/plain"); got != http.StatusUnsupportedMediaType {
+		t.Errorf("text/plain: status = %d, want 415", got)
+	}
+	if got := post(""); got != http.StatusUnsupportedMediaType {
+		t.Errorf("empty: status = %d, want 415", got)
+	}
+	// The correct type must pass, including with parameters attached.
+	if got := post("application/x-git-upload-pack-request"); got == http.StatusUnsupportedMediaType {
+		t.Error("the correct content type was rejected")
+	}
+	if got := post("application/x-git-upload-pack-request; charset=utf-8"); got == http.StatusUnsupportedMediaType {
+		t.Error("a parameterised content type was rejected")
+	}
+}
+
+// Both Basic conventions are supported: token-as-password (GitLab's, and what a
+// user:token@host URL produces) and token-as-username (GitHub's).
+func TestBothBasicAuthConventions(t *testing.T) {
+	git := requireGit(t)
+	dataDir := t.TempDir()
+	seedRepo(t, git, dataDir, "demo")
+	tokens, token := tokenFor(t, "reader:read=demo")
+
+	ts, _ := testEnv(t, Config{DataDir: dataDir, Tokens: tokens, Git: git})
+
+	get := func(user, pass string) int {
+		req, err := http.NewRequest("GET", ts.URL+"/demo.git/info/refs?service=git-upload-pack", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth(user, pass)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+
+	if got := get("git", token); got != http.StatusOK {
+		t.Errorf("token-as-password: status = %d, want 200", got)
+	}
+	if got := get(token, ""); got != http.StatusOK {
+		t.Errorf("token-as-username: status = %d, want 200", got)
+	}
+	if got := get("git", "wrong"); got != http.StatusUnauthorized {
+		t.Errorf("bad token: status = %d, want 401", got)
+	}
+}

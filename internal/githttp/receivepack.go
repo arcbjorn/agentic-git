@@ -13,6 +13,9 @@ import (
 // The audit capture is the same audit.Recorder the SSH server uses, so a push
 // produces the same record whichever transport carried it.
 func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request) {
+	if !checkContentType(w, r, receivePack) {
+		return
+	}
 	name, path, ok := s.authorize(w, r, receivePack)
 	if !ok {
 		return

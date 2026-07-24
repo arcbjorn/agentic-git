@@ -223,9 +223,17 @@ func (s *Server) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", fmt.Sprintf("application/x-%s-advertisement", svc))
 	noCache(w)
 
+	// Protocol v2 is negotiated by this header. Git has requested v2 by default
+	// since 2.26, and it exists so a fetch does not have to receive every ref on
+	// the server first; dropping the header silently downgrades every client.
+	proto := gitcmd.ProtocolVersion(r.Header.Get("Git-Protocol"))
+
 	// The advertisement is prefixed with a pkt-line naming the service, which
 	// the CGI-style transport would otherwise add. --stateless-rpc
 	// --advertise-refs produces the body only.
+	//
+	// In v2 the service line is still sent, but git emits the version line and
+	// capability list itself, so nothing else changes here.
 	if err := writePktLine(w, "# service="+string(svc)+"\n"); err != nil {
 		return
 	}
@@ -234,9 +242,10 @@ func (s *Server) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := s.cfg.Git.RunPipe(r.Context(), gitcmd.Pipe{
-		Args:   []string{svc.subcommand(), "--stateless-rpc", "--advertise-refs", "--", path},
-		Stdout: w,
-		Stderr: os.Stderr,
+		Args:     []string{svc.subcommand(), "--stateless-rpc", "--advertise-refs", "--", path},
+		Stdout:   w,
+		Stderr:   os.Stderr,
+		Protocol: proto,
 	})
 	if err != nil {
 		// The header is already written, so the response cannot become an error
@@ -247,6 +256,9 @@ func (s *Server) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 
 // handleUploadPack streams a fetch or clone.
 func (s *Server) handleUploadPack(w http.ResponseWriter, r *http.Request) {
+	if !checkContentType(w, r, uploadPack) {
+		return
+	}
 	name, path, ok := s.authorize(w, r, uploadPack)
 	if !ok {
 		return
@@ -264,13 +276,35 @@ func (s *Server) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	noCache(w)
 
 	if err := s.cfg.Git.RunPipe(r.Context(), gitcmd.Pipe{
-		Args:   []string{"upload-pack", "--stateless-rpc", "--", path},
-		Stdin:  body,
-		Stdout: newFlushWriter(w),
-		Stderr: os.Stderr,
+		Args:     []string{"upload-pack", "--stateless-rpc", "--", path},
+		Stdin:    body,
+		Stdout:   newFlushWriter(w),
+		Stderr:   os.Stderr,
+		Protocol: gitcmd.ProtocolVersion(r.Header.Get("Git-Protocol")),
 	}); err != nil {
 		s.log.Error("upload-pack failed", "repo", name, "err", err)
 	}
+}
+
+// checkContentType rejects a request body that is not the expected git RPC.
+//
+// git-http-backend enforces this, and it is a cheap CSRF defence: a browser
+// form can only send a handful of content types, none of which match
+// application/x-git-*-request. Without the check, a page could aim a
+// cross-origin POST at this endpoint using the victim's cached credentials.
+func checkContentType(w http.ResponseWriter, r *http.Request, svc service) bool {
+	want := fmt.Sprintf("application/x-%s-request", svc)
+	// The header may carry parameters (charset, etc.), so compare the media
+	// type rather than the raw value.
+	got := r.Header.Get("Content-Type")
+	if i := strings.IndexByte(got, ';'); i >= 0 {
+		got = got[:i]
+	}
+	if strings.TrimSpace(got) != want {
+		http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
+		return false
+	}
+	return true
 }
 
 // noCache marks a response uncacheable.

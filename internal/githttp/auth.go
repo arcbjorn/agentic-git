@@ -15,9 +15,12 @@ import (
 // differently:
 //
 //   - Basic, which is what the git HTTP client sends. git has no notion of a
-//     bearer token, so a token is carried as the password and the username is
-//     ignored — the same convention GitHub and GitLab use, which means an agent
-//     can use a stock credential helper with no custom configuration.
+//     bearer token, so hosts carry one inside Basic auth. The canonical form
+//     here is token-as-password with any username, which is what
+//     `git clone http://user:TOKEN@host/repo.git` produces naturally and what
+//     GitLab documents. Token-as-username with an empty password is also
+//     accepted, since GitHub's convention puts it there; supporting both means
+//     any stock credential helper works without custom configuration.
 //   - Bearer, matching the JSON API, so a script already holding a token can
 //     talk to both without special-casing.
 //
