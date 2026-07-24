@@ -3,7 +3,9 @@
 // Subcommands:
 //
 //	mirror   sync every configured repository once, or on a schedule
-//	serve    serve mirrored repositories over SSH (read-only by default)
+//	init     create an empty native repository (one with no upstream)
+//	serve    serve repositories over SSH
+//	http     serve repositories over smart HTTP
 //	api      serve the JSON read API over HTTP
 //	token    mint a bearer token for the API
 //	status   report mirror freshness, as text or JSON
@@ -31,6 +33,7 @@ import (
 	"github.com/arcbjorn/agentic-git/internal/authz"
 	"github.com/arcbjorn/agentic-git/internal/config"
 	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/internal/githttp"
 	"github.com/arcbjorn/agentic-git/internal/mirror"
 	"github.com/arcbjorn/agentic-git/internal/sshd"
 	"github.com/arcbjorn/agentic-git/internal/store"
@@ -40,11 +43,13 @@ const usage = `agentic-git — a git mirror and server for agents
 
 Usage:
   agentic-git mirror [-config FILE] [-state FILE] [-once] [-interval D]
+  agentic-git init   [-config FILE] NAME...
   agentic-git serve  [-config FILE] [-keys FILE] [-host-key FILE] [-addr ADDR]
   agentic-git status [-config FILE] [-state FILE] [-json] [-stale D]
   agentic-git verify [-config FILE] [REPO...]
   agentic-git audit  [-audit FILE] [-json] [-repo NAME] [-kind KIND]
   agentic-git api    [-config FILE] [-tokens FILE] [-addr ADDR]
+  agentic-git http   [-config FILE] [-tokens FILE] [-addr ADDR] [-allow-push]
   agentic-git token  NAME:read=REPOS
   agentic-git keygen [-host-key FILE]
 
@@ -70,12 +75,16 @@ func main() {
 		err = cmdServe(ctx, os.Args[2:])
 	case "status":
 		err = cmdStatus(os.Args[2:])
+	case "init":
+		err = cmdInit(ctx, os.Args[2:])
 	case "verify":
 		err = cmdVerify(ctx, os.Args[2:])
 	case "audit":
 		err = cmdAudit(os.Args[2:])
 	case "api":
 		err = cmdAPI(ctx, os.Args[2:])
+	case "http":
+		err = cmdHTTP(ctx, os.Args[2:])
 	case "token":
 		err = cmdToken(os.Args[2:])
 	case "keygen":
@@ -143,6 +152,11 @@ func cmdMirror(ctx context.Context, args []string) error {
 		reports, syncErr := m.SyncAll(ctx)
 		now := time.Now().UTC()
 		for _, rep := range reports {
+			// A native repo was never fetched, so recording a success would
+			// reset a freshness clock that does not apply to it.
+			if rep.Skipped {
+				continue
+			}
 			if rep.OK() {
 				st.RecordSuccess(rep.Name, now, rep.HeadSHA, rep.Refs, rep.SizeBytes)
 			} else {
@@ -239,7 +253,15 @@ func cmdServe(ctx context.Context, args []string) error {
 		AllowPush: *allowPush,
 	}
 
-	if *allowPush {
+	natives := nativeNames(cfg)
+	if len(natives) > 0 {
+		serveCfg.IsNative = nativeLookup(cfg)
+	}
+
+	// Any configuration that can accept a write needs an audit log: either the
+	// flag is set, or there is at least one native repo, which is writable
+	// without it.
+	if *allowPush || len(natives) > 0 {
 		// Opened here rather than inside the server so a bad path fails at
 		// startup instead of on the first push.
 		auditLog, err := audit.Open(*auditPath)
@@ -248,8 +270,15 @@ func cmdServe(ctx context.Context, args []string) error {
 		}
 		defer auditLog.Close()
 		serveCfg.Audit = auditLog
-		log.Warn("pushes are ENABLED", "audit_log", *auditPath)
-	} else {
+	}
+
+	switch {
+	case *allowPush:
+		log.Warn("pushes are ENABLED for all repositories", "audit_log", *auditPath)
+	case len(natives) > 0:
+		log.Info("pushes enabled for native repos; mirrors are read-only",
+			"native", strings.Join(natives, ","), "audit_log", *auditPath)
+	default:
 		log.Info("serving read-only (pass -allow-push to accept writes)")
 	}
 
@@ -260,11 +289,39 @@ func cmdServe(ctx context.Context, args []string) error {
 	return srv.Serve(ctx)
 }
 
+// nativeNames lists the configured repos that have no upstream.
+func nativeNames(cfg *config.Config) []string {
+	var names []string
+	for _, r := range cfg.Repos {
+		if r.Native() {
+			names = append(names, r.Name)
+		}
+	}
+	return names
+}
+
+// nativeLookup builds the predicate the servers use to decide whether a repo is
+// writable without -allow-push. It resolves against the config rather than the
+// filesystem: what a repository *is* comes from the reviewable config, not from
+// what happens to be on disk.
+func nativeLookup(cfg *config.Config) func(string) bool {
+	native := map[string]bool{}
+	for _, r := range cfg.Repos {
+		if r.Native() {
+			native[r.Name] = true
+		}
+	}
+	return func(name string) bool { return native[name] }
+}
+
 // statusLine is the JSON shape emitted by `status -json`. It is a stable
 // contract for agents, kept separate from store.Entry so the on-disk format can
 // change without breaking consumers.
 type statusLine struct {
-	Name        string `json:"name"`
+	Name string `json:"name"`
+	// Native marks a repository with no upstream. Freshness fields are absent
+	// for these: there is nothing to be fresh with respect to.
+	Native      bool   `json:"native,omitempty"`
 	Healthy     bool   `json:"healthy"`
 	Stale       bool   `json:"stale"`
 	LastSuccess string `json:"last_success,omitempty"`
@@ -300,6 +357,21 @@ func cmdStatus(args []string) error {
 	// Iterate the config, not the state, so a repo that has never synced still
 	// appears — silence is exactly the failure worth surfacing.
 	for _, repo := range cfg.Repos {
+		// Native repos never sync, so staleness does not apply. The only thing
+		// that can be wrong is that the repository was never created; treating
+		// absence of sync state as a problem would make `status` permanently
+		// non-zero and useless as a monitoring check.
+		if repo.Native() {
+			line := statusLine{Name: repo.Name, Native: true, Healthy: true}
+			if _, err := os.Stat(filepath.Join(cfg.Path(repo.Name), "HEAD")); err != nil {
+				line.Healthy = false
+				line.LastError = "not created (run: agentic-git init " + repo.Name + ")"
+				problems++
+			}
+			lines = append(lines, line)
+			continue
+		}
+
 		e, ok := st.Get(repo.Name)
 		if !ok {
 			lines = append(lines, statusLine{Name: repo.Name, Stale: true})
@@ -339,6 +411,10 @@ func cmdStatus(args []string) error {
 		for _, l := range lines {
 			state := "ok"
 			switch {
+			case l.Native && !l.Healthy:
+				state = "MISSING"
+			case l.Native:
+				state = "native"
 			case !l.Healthy && l.Failures > 0:
 				state = "FAILING"
 			case l.Stale:
@@ -361,6 +437,39 @@ func cmdStatus(args []string) error {
 	// Non-zero exit when anything is wrong, so a monitor can call this directly.
 	if problems > 0 {
 		return fmt.Errorf("%d of %d mirrors need attention", problems, len(lines))
+	}
+	return nil
+}
+
+// cmdInit creates the on-disk repository for a native repo declared in the
+// config. Declaring and creating are separate steps on purpose: the config is
+// the reviewable list of what should exist, and this is the action that makes
+// it so.
+func cmdInit(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/agentic-git/repos.toml", "configuration file")
+	_ = fs.Parse(args)
+
+	names := fs.Args()
+	if len(names) == 0 {
+		return fmt.Errorf("usage: agentic-git init NAME...")
+	}
+
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	git := &gitcmd.Runner{}
+	if err := git.Available(); err != nil {
+		return err
+	}
+	m := mirror.New(cfg, git, newLogger(false))
+
+	for _, name := range names {
+		if err := m.Init(ctx, name); err != nil {
+			return err
+		}
+		fmt.Printf("created %s\n", cfg.Path(name))
 	}
 	return nil
 }
@@ -556,6 +665,96 @@ func cmdAPI(ctx context.Context, args []string) error {
 	}()
 
 	log.Info("serving read API", "addr", *addr, "identities", len(tokens))
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+// cmdHTTP serves git over smart HTTP.
+//
+// It is a separate listener from `api` rather than more routes on it: the JSON
+// API is a small, bounded, timeout-wrapped surface, while git transport streams
+// unbounded data for as long as a clone takes. Keeping them apart means the two
+// can have the timeouts each actually needs.
+func cmdHTTP(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("http", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/agentic-git/repos.toml", "configuration file")
+	tokensPath := fs.String("tokens", "/etc/agentic-git/tokens", "bearer token file")
+	addr := fs.String("addr", "127.0.0.1:2225", "listen address")
+	jsonLog := fs.Bool("json", false, "log in JSON")
+	allowPush := fs.Bool("allow-push", false, "accept pushes to mirrors (native repos always accept them)")
+	auditPath := fs.String("audit", "/var/lib/agentic-git/audit.jsonl", "append-only audit log for accepted writes")
+	_ = fs.Parse(args)
+
+	log := newLogger(*jsonLog)
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+
+	tokens, err := api.LoadTokens(*tokensPath)
+	if err != nil {
+		return fmt.Errorf("tokens %s: %w", *tokensPath, err)
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("tokens %s: no tokens configured", *tokensPath)
+	}
+
+	git := &gitcmd.Runner{}
+	if err := git.Available(); err != nil {
+		return err
+	}
+
+	serveCfg := githttp.Config{
+		DataDir:   cfg.DataDir,
+		Tokens:    tokens,
+		Git:       git,
+		Logger:    log,
+		AllowPush: *allowPush,
+	}
+
+	natives := nativeNames(cfg)
+	if len(natives) > 0 {
+		serveCfg.IsNative = nativeLookup(cfg)
+	}
+	if *allowPush || len(natives) > 0 {
+		auditLog, err := audit.Open(*auditPath)
+		if err != nil {
+			return fmt.Errorf("audit log: %w", err)
+		}
+		defer auditLog.Close()
+		serveCfg.Audit = auditLog
+	}
+
+	srv, err := githttp.New(serveCfg)
+	if err != nil {
+		return err
+	}
+
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	switch {
+	case *allowPush:
+		log.Warn("serving git over http; pushes are ENABLED for all repositories", "addr", *addr)
+	case len(natives) > 0:
+		log.Info("serving git over http; pushes enabled for native repos",
+			"addr", *addr, "native", strings.Join(natives, ","))
+	default:
+		log.Info("serving git over http (read-only)", "addr", *addr)
+	}
+
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}
