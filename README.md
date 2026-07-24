@@ -120,6 +120,20 @@ git clone http://git:$TOKEN@<tailscale-host>:2225/infra.git
 Both doors lead to the same rules: the same identities, the same per-repository
 grants, and the same audit log.
 
+The token goes in the password half, which is what a `user:token@host` URL
+produces and what most credential helpers store; the username is ignored. A
+token in the *username* half with an empty password also works, matching the
+other common convention, so a stock helper configured either way will
+authenticate.
+
+**Protocol conformance.** Both transports negotiate git's wire protocol v2 —
+requested by clients by default since git 2.26 — and fall back to v0 when the
+client does not ask for it. v2 is what keeps a fetch from having to receive the
+server's entire ref advertisement first, so a server that ignores the request
+silently makes every client slower. Transport and pack negotiation are run by
+the system `git` binary in `--stateless-rpc` mode, the same mechanism
+`git-http-backend` uses.
+
 ## Repositories with no upstream
 
 A repo entry with no `source` is *native*: it has no upstream, and this server
@@ -336,6 +350,17 @@ between a backup and the belief in one.
 - **Only the smart HTTP protocol is served.** The dumb transport would expose
   the object database over static paths, so a request without a service
   parameter is refused rather than falling back to it.
+- **The RPC content type is enforced.** A POST that is not
+  `application/x-git-*-request` is rejected with 415. Beyond matching
+  `git-http-backend`, this is a cheap CSRF defence: a browser form cannot send
+  that content type, so a cross-origin POST cannot reach the git RPC using a
+  victim's cached credentials.
+- **The subprocess environment is built from nothing.** `GIT_PROTOCOL` is the
+  only client-supplied variable that reaches git, and only after being validated
+  against an allowlist of the exact values the protocol negotiates. Every other
+  SSH `env` request is ignored — honouring an arbitrary one would let a remote
+  peer set `GIT_DIR` and redirect the repository out from under every path
+  check.
 - **Repository names are validated three times** — parsed, checked against the
   same rules the config uses, then confirmed to resolve inside the data
   directory. This is the one input that arrives from a remote client.
