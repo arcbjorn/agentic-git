@@ -335,6 +335,20 @@ been failing for a week still has plausible-looking files on disk; only the
 recorded last-success reveals it is stale. That distinction is the difference
 between a backup and the belief in one.
 
+`status` reports that as one label per repository:
+
+| Label | Meaning |
+| --- | --- |
+| `ok` | Synced, verified, and within the staleness window. |
+| `STALE` | Succeeded once, but not recently enough — it has aged out. |
+| `NEVER` | Has never produced a usable copy. Waiting will not fix it. |
+| `FAILING` | Failing since its last success; `DETAIL` carries the error. |
+| `native` | No upstream, so freshness does not apply. |
+| `MISSING` | Declared in the config but never created (run `init`). |
+
+`STALE` and `NEVER` are deliberately separate: both mean the copy is not
+current, but only the first describes a mirror that has ever actually worked.
+
 ## Security model
 
 - **Identity is the credential, not the username.** Over SSH the username is

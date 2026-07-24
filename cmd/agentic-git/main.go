@@ -333,6 +333,29 @@ type statusLine struct {
 	SizeBytes   int64  `json:"size_bytes,omitempty"`
 }
 
+// statusState labels one repository for the status table.
+//
+// Order matters. A mirror that has never succeeded is also stale — StaleAfter
+// reports true for a zero last-success — so NEVER has to be tested before
+// STALE or it can never be reached. The two are different diagnoses: STALE is a
+// copy that worked and has since aged out, NEVER is one that has yet to produce
+// a usable copy at all, and waiting fixes only the first.
+func statusState(l statusLine) string {
+	switch {
+	case l.Native && !l.Healthy:
+		return "MISSING"
+	case l.Native:
+		return "native"
+	case !l.Healthy && l.Failures > 0:
+		return "FAILING"
+	case l.LastSuccess == "":
+		return "NEVER"
+	case l.Stale:
+		return "STALE"
+	}
+	return "ok"
+}
+
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	configPath := fs.String("config", "/etc/agentic-git/repos.toml", "configuration file")
@@ -414,19 +437,7 @@ func cmdStatus(args []string) error {
 	} else {
 		fmt.Printf("%-28s %-8s %-22s %s\n", "REPO", "STATE", "LAST SUCCESS", "DETAIL")
 		for _, l := range lines {
-			state := "ok"
-			switch {
-			case l.Native && !l.Healthy:
-				state = "MISSING"
-			case l.Native:
-				state = "native"
-			case !l.Healthy && l.Failures > 0:
-				state = "FAILING"
-			case l.Stale:
-				state = "STALE"
-			case l.LastSuccess == "":
-				state = "NEVER"
-			}
+			state := statusState(l)
 			last := l.LastSuccess
 			if last == "" {
 				last = "-"
