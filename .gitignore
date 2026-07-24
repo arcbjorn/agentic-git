@@ -1,0 +1,18 @@
+# Build output
+/agentic-git
+/dist/
+
+# Local config and state: the examples under deploy/ are what belongs in git.
+/repos.toml
+/authorized_keys
+/tokens
+/state.json
+/audit.jsonl
+/serve.env
+/api.env
+
+# Keys never belong in a repository.
+*.pem
+ssh_host_*
+id_ed25519*
+*.key
