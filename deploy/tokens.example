@@ -1,0 +1,26 @@
+# agentic-git API tokens. Copy to /etc/agentic-git/tokens.
+#
+#   <sha256-hex>  <name>:read=<repos>
+#
+# The token itself is NEVER stored here — only its SHA-256 digest. A leaked
+# copy of this file is therefore not a set of working credentials. The grant
+# syntax is identical to authorized_keys, so there is one thing to learn.
+#
+# Mint a token (the plaintext is printed once and not saved anywhere):
+#
+#   agentic-git token watch:read='*'
+#
+# Then paste the printed digest line below and give the plaintext to the agent
+# via its own secret store — for Odin, the profile's .env file.
+#
+# Scope works exactly as it does over SSH: a repository not granted is
+# invisible, and requesting it returns the same "not found" as a repository
+# that does not exist, so a token cannot enumerate what it cannot reach.
+#
+# Revoking is deleting the line and restarting the service.
+
+# A monitoring agent that can read every mirror.
+# 1c84e1a3db7e1bffe4f3935832459102808a0f9505284311bae0a9d7932cef64 watch:read=*
+
+# An agent scoped to one repository.
+# 9f2c...  builder:read=odin
