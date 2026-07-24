@@ -6,6 +6,11 @@ It keeps bare mirrors of upstream repositories, verifies they are actually
 restorable, and serves them over SSH with a per-agent key and an explicit
 per-repository scope.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <img alt="GitHub is fetched into a mirror that verifies every clone and stores bare mirrors on disk. Those are served two ways: git over SSH on port 2223, and a JSON read API on port 2224. Each agent connects with its own key or token, scoped to specific repositories." src="docs/architecture.svg" width="100%">
+</picture>
+
 ## Why this exists
 
 Two problems, one tool:
