@@ -189,6 +189,82 @@ func TestSyncCreatesAndVerifiesMirror(t *testing.T) {
 	}
 }
 
+// The ref count is the number of refs, not refs plus HEAD.
+//
+// `show-ref --head` prepends HEAD, which is a symbolic pointer at one of the
+// refs rather than a ref in its own right. Counting it reported one too many,
+// and the number is persisted in state and served by `status -json`.
+func TestVerifyCountsRefsWithoutHead(t *testing.T) {
+	r := testRunner(t)
+	ctx := context.Background()
+	src := upstream(t, r)
+
+	// Two branches and a tag on top of the fixture's single branch.
+	for _, args := range [][]string{
+		{"branch", "second"},
+		{"branch", "third"},
+		{"tag", "v1.0.0"},
+	} {
+		if _, err := r.Run(ctx, src, args...); err != nil {
+			t.Fatalf("git %s: %v", strings.Join(args, " "), err)
+		}
+	}
+
+	repo := config.Repo{Name: "demo", Source: src}
+	m, cfg := newMirrorer(t, r, repo)
+	if rep := m.Sync(ctx, repo); !rep.OK() {
+		t.Fatalf("sync failed: %v", rep.Err)
+	}
+
+	// Ask git directly what the mirror actually holds.
+	res, err := r.Run(ctx, cfg.Path("demo"), "show-ref")
+	if err != nil {
+		t.Fatalf("show-ref: %v", err)
+	}
+	want := len(strings.Split(strings.TrimSpace(res.Stdout), "\n"))
+
+	rep := m.Verify(ctx, "demo")
+	if !rep.OK() {
+		t.Fatalf("verify failed: %v", rep.Err)
+	}
+	if rep.Refs != want {
+		t.Errorf("Refs = %d, want %d (HEAD counted as a ref?)", rep.Refs, want)
+	}
+}
+
+// A mirror and a native repo holding the same refs must report the same count:
+// the two verify paths are separate functions and drifted apart once already.
+func TestNativeAndMirrorAgreeOnRefCount(t *testing.T) {
+	r := testRunner(t)
+	ctx := context.Background()
+	src := upstream(t, r)
+
+	mirrored := config.Repo{Name: "mirrored", Source: src}
+	native := config.Repo{Name: "native"}
+	m, cfg := newMirrorer(t, r, mirrored, native)
+
+	if rep := m.Sync(ctx, mirrored); !rep.OK() {
+		t.Fatalf("sync failed: %v", rep.Err)
+	}
+	if err := m.Init(ctx, "native"); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	// Give the native repo the same history by pushing the mirror into it.
+	if _, err := r.Run(ctx, cfg.Path("mirrored"), "push", "--quiet", cfg.Path("native"), "refs/heads/main:refs/heads/main"); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	mirrorRep := m.Verify(ctx, "mirrored")
+	nativeRep := m.Verify(ctx, "native")
+	if !mirrorRep.OK() || !nativeRep.OK() {
+		t.Fatalf("verify failed: mirror=%v native=%v", mirrorRep.Err, nativeRep.Err)
+	}
+	if mirrorRep.Refs != nativeRep.Refs {
+		t.Errorf("mirror reports %d refs, native reports %d for the same single branch",
+			mirrorRep.Refs, nativeRep.Refs)
+	}
+}
+
 func TestSyncIsIdempotent(t *testing.T) {
 	r := testRunner(t)
 	src := upstream(t, r)

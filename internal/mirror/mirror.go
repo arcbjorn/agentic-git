@@ -248,7 +248,7 @@ func (m *Mirrorer) verifyAllowingEmpty(ctx context.Context, path string, rep *Re
 	if err != nil || strings.TrimSpace(refs.Stdout) == "" {
 		return nil
 	}
-	rep.Refs = len(strings.Split(strings.TrimSpace(refs.Stdout), "\n"))
+	rep.Refs = countLines(refs.Stdout)
 
 	// HEAD may point at an unborn branch even when other refs exist, so a
 	// failure to resolve it is not an error here.
@@ -282,11 +282,15 @@ func (m *Mirrorer) verify(ctx context.Context, path string, rep *Report) error {
 	}
 	rep.HeadSHA = strings.TrimSpace(head.Stdout)
 
-	refs, err := m.git.Run(ctx, path, "show-ref", "--head")
+	// No --head: that flag adds HEAD to the listing, which is a symbolic pointer
+	// at one of the refs below rather than a ref of its own. Counting it would
+	// report one more ref than the repository has, and would disagree with the
+	// count a native repo reports for identical contents.
+	refs, err := m.git.Run(ctx, path, "show-ref")
 	if err != nil {
 		return fmt.Errorf("no refs found: %w", err)
 	}
-	rep.Refs = len(strings.Split(strings.TrimSpace(refs.Stdout), "\n"))
+	rep.Refs = countLines(refs.Stdout)
 	if rep.Refs == 0 {
 		return errors.New("mirror contains no refs")
 	}
@@ -317,6 +321,21 @@ func isBareRepo(path string) (bool, error) {
 		return false, fmt.Errorf("%s exists but is not a git repository", path)
 	}
 	return true, nil
+}
+
+// countLines counts non-empty lines in command output.
+//
+// strings.Split on an empty string yields one empty element, so counting its
+// result reports 1 for output containing nothing. That makes an "is it zero"
+// check silently unreachable, which is why this counts what is actually there.
+func countLines(out string) int {
+	n := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	return n
 }
 
 // parseSizePack extracts "size-pack: <kib>" from `git count-objects -v`.
