@@ -13,10 +13,16 @@
 // then checked to be inside it — path traversal is rejected three times over
 // because this is the one input that arrives from a remote client.
 //
-// Writes require two independent conditions: Config.AllowPush must be set on
-// the server, and the identity must hold a write grant for that repository.
-// Enabling pushes also requires an audit log, so an accepted write is always
-// attributable — New refuses the configuration otherwise.
+// Writes always require the identity to hold a write grant for the repository.
+// Whether the server accepts writes to that repository at all depends on what
+// it is: a mirror needs Config.AllowPush, because its authority lives upstream
+// and a push would silently diverge it. A native repo has no upstream and this
+// server is its origin, so it accepts writes without the flag — refusing them
+// would leave the repository with no way to be written at all.
+//
+// Any configuration that can accept a write requires an audit log, so an
+// accepted write is always attributable — New refuses the configuration
+// otherwise.
 package sshd
 
 import (
@@ -54,10 +60,21 @@ type Config struct {
 	Git *gitcmd.Runner
 	// Logger receives connection and authorization events.
 	Logger *slog.Logger
-	// AllowPush enables git-receive-pack. It defaults to false so that serving
-	// is read-only unless writes are turned on deliberately; an identity's
-	// write grant alone is not enough.
+	// AllowPush enables git-receive-pack on mirrors. It defaults to false so
+	// that serving a mirror is read-only unless writes are turned on
+	// deliberately; an identity's write grant alone is not enough.
+	//
+	// It does not gate native repos: see IsNative.
 	AllowPush bool
+	// IsNative reports whether a repo has no upstream. Native repos accept
+	// pushes without AllowPush, because a repository whose only copy lives here
+	// is useless read-only -- there is no upstream to push to instead. The
+	// per-identity write grant still applies, so this widens which repos can be
+	// written, never who may write them.
+	//
+	// A nil func means "nothing is native", which keeps a zero Config
+	// read-only.
+	IsNative func(repo string) bool
 	// Audit records accepted ref updates. Required when AllowPush is set: a
 	// write nobody recorded is the thing this phase exists to prevent.
 	Audit *audit.Log
@@ -100,9 +117,16 @@ func New(cfg Config) (*Server, error) {
 		cfg.HandshakeTimeout = defaultHandshakeTimeout
 	}
 	// Refuse to serve writes with no audit log rather than quietly accepting
-	// unrecorded pushes.
-	if cfg.AllowPush && cfg.Audit == nil {
-		return nil, errors.New("sshd: AllowPush requires an audit log")
+	// unrecorded pushes. Native repos are writable without AllowPush, so they
+	// carry the same requirement: any configuration that can accept a push
+	// needs somewhere to record it.
+	if cfg.Audit == nil {
+		if cfg.AllowPush {
+			return nil, errors.New("sshd: AllowPush requires an audit log")
+		}
+		if cfg.IsNative != nil {
+			return nil, errors.New("sshd: serving native repos requires an audit log")
+		}
 	}
 	// Resolve once so every later comparison is against a canonical path.
 	abs, err := filepath.Abs(cfg.DataDir)
@@ -334,9 +358,12 @@ func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, re
 	// configured to accept pushes at all, and this identity must hold a write
 	// grant on this repository. Either alone is not enough.
 	if service == "git-receive-pack" {
-		if !s.cfg.AllowPush {
+		// A native repo is this server's own; -allow-push exists to protect
+		// mirrors, whose authority lives upstream, from being diverged by a
+		// write. It does not apply here.
+		if !s.cfg.AllowPush && !s.native(name) {
 			s.log.Warn("push refused: server is read-only", "identity", identity, "repo", name)
-			s.fail(ch, "this server is read-only; push is not enabled")
+			s.fail(ch, "this server is read-only for mirrors; push is not enabled")
 			return 1
 		}
 		if access < authz.Write {
@@ -368,6 +395,11 @@ func (s *Server) runGitCommand(ctx context.Context, ch ssh.Channel, identity, re
 		return 1
 	}
 	return 0
+}
+
+// native reports whether a repo accepts writes without AllowPush.
+func (s *Server) native(repo string) bool {
+	return s.cfg.IsNative != nil && s.cfg.IsNative(repo)
 }
 
 func (s *Server) lookupIdentity(name string) *authz.Identity {

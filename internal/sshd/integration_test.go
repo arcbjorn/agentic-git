@@ -337,6 +337,131 @@ func pushEnv(t *testing.T, grant string, allowPush bool) (git *gitcmd.Runner, po
 	return git, port, clientKey, auditPath, dataDir
 }
 
+// nativeEnv sets up a server that is read-only for mirrors but treats "demo" as
+// a native repo, which is the posture `serve` uses when the config declares one.
+func nativeEnv(t *testing.T, grant string) (git *gitcmd.Runner, port, clientKey, auditPath, dataDir string) {
+	t.Helper()
+	git = requireGit(t)
+	dir := t.TempDir()
+	dataDir = filepath.Join(dir, "repos")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	seedRepo(t, git, dataDir, "demo")
+	seedRepo(t, git, dataDir, "mirrored")
+
+	hostKey, _, _ := keyPair(t, dir, "host_key")
+	_, clientKey, authLine := keyPair(t, dir, "client_key")
+	reg, err := authz.ParseRegistry(strings.NewReader(authLine + " " + grant + "\n"))
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+
+	auditPath = filepath.Join(dir, "audit.jsonl")
+	auditLog, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { auditLog.Close() })
+
+	port = startServerWith(t, Config{
+		HostKey:  hostKey,
+		Registry: reg,
+		DataDir:  dataDir,
+		Git:      git,
+		Audit:    auditLog,
+		// AllowPush deliberately left false: only "demo" is native.
+		IsNative: func(name string) bool { return name == "demo" },
+	})
+	return git, port, clientKey, auditPath, dataDir
+}
+
+// A native repo accepts a push without -allow-push: this server is its origin,
+// so refusing writes would leave it with no way to be written at all.
+func TestPushToNativeRepoSucceedsWithoutAllowPush(t *testing.T) {
+	git, port, clientKey, auditPath, dataDir := nativeEnv(t, "deployer:write=demo")
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "work")
+	if err := cloneWith(t, git, clientKey, port, "demo", dest); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	commitInto(t, git, dest, "native push")
+
+	if out, err := pushTo(t, clientKey, port, dest, "HEAD:main"); err != nil {
+		t.Fatalf("push to a native repo failed: %v: %s", err, out)
+	}
+
+	res, err := git.Run(context.Background(), filepath.Join(dataDir, "demo.git"), "log", "--oneline", "-1", "main")
+	if err != nil {
+		t.Fatalf("read pushed ref: %v", err)
+	}
+	if !strings.Contains(res.Stdout, "native push") {
+		t.Fatalf("pushed commit missing from the server: %q", res.Stdout)
+	}
+
+	// Writes accepted without the flag must still be attributable.
+	events, err := audit.Read(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	if len(events) == 0 {
+		t.Fatal("a push to a native repo must be audited")
+	}
+}
+
+// Being native widens which repos accept writes, never who may write them.
+func TestPushToNativeRepoStillNeedsWriteGrant(t *testing.T) {
+	git, port, clientKey, _, _ := nativeEnv(t, "reader:read=demo")
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "work")
+	if err := cloneWith(t, git, clientKey, port, "demo", dest); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	commitInto(t, git, dest, "attempt")
+
+	out, err := pushTo(t, clientKey, port, dest, "HEAD:main")
+	if err == nil {
+		t.Fatal("push to a native repo succeeded without a write grant")
+	}
+	if !strings.Contains(out, "write access") {
+		t.Errorf("expected a write-access message, got: %s", out)
+	}
+}
+
+// Native status is per repo: a mirror on the same server stays read-only.
+func TestMirrorStaysReadOnlyAlongsideNativeRepo(t *testing.T) {
+	git, port, clientKey, _, _ := nativeEnv(t, "deployer:write=*")
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "work")
+	if err := cloneWith(t, git, clientKey, port, "mirrored", dest); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	commitInto(t, git, dest, "attempt")
+
+	out, err := pushTo(t, clientKey, port, dest, "HEAD:main")
+	if err == nil {
+		t.Fatal("push to a mirror succeeded while the server was read-only for mirrors")
+	}
+	if !strings.Contains(out, "read-only") {
+		t.Errorf("expected a read-only message, got: %s", out)
+	}
+}
+
+// Serving native repos can accept writes, so it carries the same audit
+// requirement that AllowPush does.
+func TestNativeReposRequireAuditLog(t *testing.T) {
+	hostKey, _, _ := keyPair(t, t.TempDir(), "host_key")
+	_, err := New(Config{
+		HostKey:  hostKey,
+		Registry: &authz.Registry{},
+		DataDir:  t.TempDir(),
+		IsNative: func(string) bool { return true },
+	})
+	if err == nil {
+		t.Fatal("serving native repos without an audit log must be refused")
+	}
+}
+
 // A push must be refused when the server is read-only, even with a write grant.
 func TestPushRefusedWhenServerReadOnly(t *testing.T) {
 	git, port, clientKey, _, _ := pushEnv(t, "deployer:write=demo", false)
