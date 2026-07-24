@@ -25,3 +25,12 @@ interval = "1h"
 [[repo]]
 name = "odin"
 source = "git@github.com:arcbjorn/odin.git"
+
+# A repo with no source is native: it has no upstream and this server is its
+# origin. Nothing syncs it, `status` does not track freshness for it, and it
+# accepts pushes without -allow-push -- a repository whose only copy lives here
+# would be useless read-only. The per-identity write grant still applies.
+#
+# Create it once with: agentic-git init scratch
+[[repo]]
+name = "scratch"

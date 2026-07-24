@@ -64,6 +64,107 @@ func newMirrorer(t *testing.T, r *gitcmd.Runner, repos ...config.Repo) (*Mirrore
 	return New(cfg, r, quietLogger()), cfg
 }
 
+// A native repo has no upstream, so Sync must not touch it at all. If it ever
+// fell through to the clone path it would try to clone from "" -- and worse, a
+// re-clone would destroy history this server holds the only copy of.
+func TestSyncSkipsNativeRepo(t *testing.T) {
+	r := testRunner(t)
+	repo := config.Repo{Name: "scratch"}
+	m, cfg := newMirrorer(t, r, repo)
+
+	rep := m.Sync(context.Background(), repo)
+	if !rep.OK() {
+		t.Fatalf("sync of a native repo should not fail: %v", rep.Err)
+	}
+	if !rep.Skipped {
+		t.Error("expected Skipped for a native repo")
+	}
+	if rep.Created {
+		t.Error("sync must not create a native repo; init does that")
+	}
+	if _, err := os.Stat(cfg.Path("scratch")); !os.IsNotExist(err) {
+		t.Error("sync must not have written anything to disk")
+	}
+}
+
+func TestInitCreatesNativeRepo(t *testing.T) {
+	r := testRunner(t)
+	m, cfg := newMirrorer(t, r, config.Repo{Name: "scratch"})
+
+	ctx := context.Background()
+	if err := m.Init(ctx, "scratch"); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Path("scratch"), "HEAD")); err != nil {
+		t.Fatalf("expected a bare repo on disk: %v", err)
+	}
+	// It must be usable as a push target straight away.
+	rep := m.Verify(ctx, "scratch")
+	if !rep.OK() {
+		t.Fatalf("freshly created repo does not verify: %v", rep.Err)
+	}
+}
+
+// Init on a mirror would create an empty repo that the next sync then has to
+// reconcile, so it is refused.
+func TestInitRefusesMirrorAndUnknownAndExisting(t *testing.T) {
+	r := testRunner(t)
+	m, _ := newMirrorer(t, r,
+		config.Repo{Name: "scratch"},
+		config.Repo{Name: "upstream", Source: "https://example.com/x.git"},
+	)
+	ctx := context.Background()
+
+	if err := m.Init(ctx, "upstream"); err == nil {
+		t.Error("init should refuse a repo that has an upstream")
+	}
+	if err := m.Init(ctx, "nope"); err == nil {
+		t.Error("init should refuse a repo that is not in the config")
+	}
+	if err := m.Init(ctx, "scratch"); err != nil {
+		t.Fatalf("first init: %v", err)
+	}
+	if err := m.Init(ctx, "scratch"); err == nil {
+		t.Error("init should refuse an existing repo rather than silently succeeding")
+	}
+}
+
+// An empty native repo -- created but never pushed to -- is a legitimate state,
+// not a broken mirror.
+func TestVerifyAcceptsEmptyNativeRepo(t *testing.T) {
+	r := testRunner(t)
+	repo := config.Repo{Name: "scratch"}
+	m, cfg := newMirrorer(t, r, repo)
+
+	ctx := context.Background()
+	if _, err := r.Run(ctx, "", "init", "--bare", "--quiet", cfg.Path("scratch")); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+
+	rep := m.Verify(ctx, "scratch")
+	if !rep.OK() {
+		t.Fatalf("an empty native repo should verify: %v", rep.Err)
+	}
+	if rep.Refs != 0 {
+		t.Errorf("refs = %d, want 0 for an empty repo", rep.Refs)
+	}
+}
+
+// A native repo that was never created should say so, and point at the fix.
+func TestVerifyReportsUncreatedNativeRepo(t *testing.T) {
+	r := testRunner(t)
+	repo := config.Repo{Name: "scratch"}
+	m, _ := newMirrorer(t, r, repo)
+
+	rep := m.Verify(context.Background(), "scratch")
+	if rep.OK() {
+		t.Fatal("expected an error for a repo that does not exist")
+	}
+	if !strings.Contains(rep.Err.Error(), "init") {
+		t.Errorf("error should suggest init, got: %v", rep.Err)
+	}
+}
+
 func TestSyncCreatesAndVerifiesMirror(t *testing.T) {
 	r := testRunner(t)
 	src := upstream(t, r)

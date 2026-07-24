@@ -41,6 +41,10 @@ type Report struct {
 	Name string
 	// Created is true when this run made the initial clone.
 	Created bool
+	// Skipped is true when there was nothing to sync, which is the normal
+	// outcome for a native repo. It is distinct from a successful sync: no
+	// network call happened and the freshness clock should not be reset.
+	Skipped bool
 	// HeadSHA is the commit HEAD resolved to after the sync.
 	HeadSHA string
 	// Refs is the number of refs present after the sync.
@@ -89,6 +93,16 @@ func (m *Mirrorer) Sync(ctx context.Context, repo config.Repo) Report {
 	rep := Report{Name: repo.Name}
 	path := m.cfg.Path(repo.Name)
 	log := m.log.With("repo", repo.Name)
+
+	// A native repo has no upstream to fetch from, and this server holds its
+	// only copy. Returning early is not just an optimisation: `git remote
+	// update` on it would be an error, and any fallback to re-cloning would
+	// destroy history that exists nowhere else.
+	if repo.Native() {
+		rep.Skipped = true
+		rep.Duration = time.Since(start)
+		return rep
+	}
 
 	exists, err := isBareRepo(path)
 	if err != nil {
@@ -142,7 +156,48 @@ func (m *Mirrorer) Sync(ctx context.Context, repo config.Repo) Report {
 	return rep
 }
 
-// Verify checks an existing mirror without touching the network.
+// Init creates an empty bare repository for a native repo.
+//
+// It refuses to touch a repo that has an upstream: those are created by Sync as
+// a mirror clone, and initialising one by hand would produce an empty
+// repository that the next sync then has to reconcile.
+//
+// Creating an existing repository is an error rather than a no-op. `init` on a
+// repo that already holds commits is almost always a typo'd name, and the
+// alternative reading -- "make sure this exists" -- is what verify is for.
+func (m *Mirrorer) Init(ctx context.Context, name string) error {
+	repo, ok := m.cfg.Lookup(name)
+	if !ok {
+		return fmt.Errorf("repo %q is not in the config", name)
+	}
+	if !repo.Native() {
+		return fmt.Errorf("repo %q mirrors %s; run `agentic-git mirror` to create it", name, repo.Source)
+	}
+
+	path := m.cfg.Path(name)
+	exists, err := isBareRepo(path)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("repo %q already exists at %s", name, path)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	// --shared=false keeps the permissions the service user's umask gives it;
+	// the directory is already restricted to that user.
+	if _, err := m.git.Run(ctx, "", "init", "--bare", "--quiet", "--", path); err != nil {
+		// Leave nothing half-built, matching the clone path.
+		os.RemoveAll(path)
+		return fmt.Errorf("init: %w", err)
+	}
+	m.log.Info("created native repo", "repo", name, "path", path)
+	return nil
+}
+
+// Verify checks an existing repository without touching the network.
 //
 // This is what makes "the backup is fine" a claim rather than an assumption:
 // it is runnable at any time, independently of whether a sync just happened.
@@ -156,13 +211,54 @@ func (m *Mirrorer) Verify(ctx context.Context, name string) Report {
 		return rep
 	}
 	if !exists {
-		rep.Err = fmt.Errorf("no mirror at %s", path)
+		repo, known := m.cfg.Lookup(name)
+		if known && repo.Native() {
+			rep.Err = fmt.Errorf("no repository at %s (run: agentic-git init %s)", path, name)
+		} else {
+			rep.Err = fmt.Errorf("no mirror at %s", path)
+		}
 		return rep
 	}
+
+	// An empty native repo is a legitimate state: it has been created but not
+	// yet pushed to. Demanding a resolvable HEAD would report a brand new
+	// repository as broken. Its object database is still checked below.
+	repo, known := m.cfg.Lookup(name)
+	if known && repo.Native() {
+		if err := m.verifyAllowingEmpty(ctx, path, &rep); err != nil {
+			rep.Err = err
+		}
+		return rep
+	}
+
 	if err := m.verify(ctx, path, &rep); err != nil {
 		rep.Err = err
 	}
 	return rep
+}
+
+// verifyAllowingEmpty checks integrity without requiring any commits, for a
+// native repo that may not have been pushed to yet.
+func (m *Mirrorer) verifyAllowingEmpty(ctx context.Context, path string, rep *Report) error {
+	if _, err := m.git.Run(ctx, path, "fsck", "--connectivity-only", "--no-progress"); err != nil {
+		return fmt.Errorf("integrity check failed: %w", err)
+	}
+	// No refs means empty, not broken; record it and stop.
+	refs, err := m.git.Run(ctx, path, "show-ref")
+	if err != nil || strings.TrimSpace(refs.Stdout) == "" {
+		return nil
+	}
+	rep.Refs = len(strings.Split(strings.TrimSpace(refs.Stdout), "\n"))
+
+	// HEAD may point at an unborn branch even when other refs exist, so a
+	// failure to resolve it is not an error here.
+	if head, err := m.git.Run(ctx, path, "rev-parse", "HEAD"); err == nil {
+		rep.HeadSHA = strings.TrimSpace(head.Stdout)
+	}
+	if size, err := m.git.Run(ctx, path, "count-objects", "-v"); err == nil {
+		rep.SizeBytes = parseSizePack(size.Stdout)
+	}
+	return nil
 }
 
 // verify populates rep with observed state and fails if the repository is not

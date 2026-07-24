@@ -16,16 +16,30 @@ import (
 	"time"
 )
 
-// Repo is one mirrored repository.
+// Repo is one served repository, either a mirror of an upstream or a native
+// repository that originates here.
 type Repo struct {
 	// Name is the local identity: the directory on disk (<Name>.git) and the
 	// path clients clone from. Validated by ValidateName.
 	Name string
-	// Source is the upstream URL passed to `git clone --mirror`.
+	// Source is the upstream URL passed to `git clone --mirror`. Empty means
+	// the repository is native: it has no upstream and this server is its
+	// origin. See Native.
 	Source string
 	// Interval is how often to refresh. Zero means use the global default.
+	// Ignored for native repos, which have nothing to refresh from.
 	Interval time.Duration
 }
+
+// Native reports whether the repository originates here rather than mirroring
+// an upstream.
+//
+// The distinction runs through the whole program, and always in the same
+// direction: a mirror is a reproducible copy whose authority lives elsewhere,
+// so it can be re-cloned and is read-only by default. A native repo is the only
+// copy of its history, so nothing may overwrite it from the network and writes
+// to it are the point rather than an exception.
+func (r Repo) Native() bool { return r.Source == "" }
 
 // Config is the parsed configuration file.
 type Config struct {
@@ -81,6 +95,9 @@ func ValidateName(name string) error {
 // repositories off the host, and `ext::` is a documented git transport that
 // executes a command. Restricting to network transports keeps the mirror job
 // doing only what its name suggests.
+//
+// An empty source is an error here. Callers that permit native repos check
+// Repo.Native first rather than passing the empty string through.
 func ValidateSource(src string) error {
 	if src == "" {
 		return fmt.Errorf("source URL is empty")
@@ -162,8 +179,14 @@ func Parse(r io.Reader) (*Config, error) {
 		if err := ValidateName(current.Name); err != nil {
 			return err
 		}
-		if err := ValidateSource(current.Source); err != nil {
-			return fmt.Errorf("repo %q: %w", current.Name, err)
+		// An absent source declares a native repo. A source that is present but
+		// malformed is still an error: silently treating it as native would
+		// turn a typo'd URL into a repository that never syncs and never says
+		// why.
+		if !current.Native() {
+			if err := ValidateSource(current.Source); err != nil {
+				return fmt.Errorf("repo %q: %w", current.Name, err)
+			}
 		}
 		for _, existing := range cfg.Repos {
 			if existing.Name == current.Name {

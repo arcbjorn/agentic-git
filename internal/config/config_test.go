@@ -150,6 +150,47 @@ func TestParseRejectsBadRepo(t *testing.T) {
 	}
 }
 
+func TestParseNativeRepo(t *testing.T) {
+	cfg, err := Parse(strings.NewReader(`
+[[repo]]
+name = "scratch"
+
+[[repo]]
+name = "infra"
+source = "https://github.com/acme/infra.git"
+`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	scratch, ok := cfg.Lookup("scratch")
+	if !ok {
+		t.Fatal("scratch not found")
+	}
+	if !scratch.Native() {
+		t.Error("a repo with no source should be native")
+	}
+	infra, ok := cfg.Lookup("infra")
+	if !ok {
+		t.Fatal("infra not found")
+	}
+	if infra.Native() {
+		t.Error("a repo with a source should not be native")
+	}
+}
+
+// A malformed source must stay an error rather than being read as "native".
+// Otherwise a typo'd URL silently produces a repo that never syncs.
+func TestParseRejectsMalformedSourceRatherThanTreatingItAsNative(t *testing.T) {
+	_, err := Parse(strings.NewReader(`
+[[repo]]
+name = "oops"
+source = "file:///etc"
+`))
+	if err == nil {
+		t.Fatal("expected an error for a non-network source")
+	}
+}
+
 func TestParseRejectsDuplicateNames(t *testing.T) {
 	_, err := Parse(strings.NewReader(`
 [[repo]]
