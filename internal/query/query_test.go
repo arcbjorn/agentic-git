@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +70,47 @@ func fixture(t *testing.T) *Engine {
 	run("commit", "--quiet", "-m", "add binary asset")
 
 	run("tag", "v1.0.0")
+
+	bare := filepath.Join(t.TempDir(), "repo.git")
+	if _, err := git.Run(ctx, "", "clone", "--mirror", "--", work, bare); err != nil {
+		t.Fatalf("mirror: %v", err)
+	}
+	return New(git, bare)
+}
+
+// fixtureWith builds a bare repository containing exactly the given files, for
+// tests that need a specific shape rather than the shared history above.
+func fixtureWith(t *testing.T, files map[string]string) *Engine {
+	t.Helper()
+	git := &gitcmd.Runner{Timeout: 60 * time.Second}
+	if err := git.Available(); err != nil {
+		t.Skipf("git unavailable: %v", err)
+	}
+	ctx := context.Background()
+	work := t.TempDir()
+
+	run := func(args ...string) {
+		t.Helper()
+		if _, err := git.Run(ctx, work, args...); err != nil {
+			t.Fatalf("git %s: %v", strings.Join(args, " "), err)
+		}
+	}
+
+	run("init", "--quiet", "-b", "main")
+	run("config", "user.email", "dev@example.com")
+	run("config", "user.name", "Dev")
+
+	for name, body := range files {
+		full := filepath.Join(work, name)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("add", ".")
+	run("commit", "--quiet", "-m", "fixture")
 
 	bare := filepath.Join(t.TempDir(), "repo.git")
 	if _, err := git.Run(ctx, "", "clone", "--mirror", "--", work, bare); err != nil {
@@ -407,6 +449,53 @@ func TestSearchNoMatchesIsEmpty(t *testing.T) {
 	}
 	if len(hits) != 0 {
 		t.Fatalf("got %d hits, want 0", len(hits))
+	}
+}
+
+// A colon in a filename must not corrupt parsing.
+//
+// git grep prints "<ref>:<path>:<line>:<text>", so splitting on colons attributes
+// part of the path to the line number and the hit is dropped. -z terminates the
+// filename with NUL, which is what makes this unambiguous.
+func TestSearchFindsPathContainingColon(t *testing.T) {
+	e := fixtureWith(t, map[string]string{
+		"we:ird.txt": "needle in a colon path\n",
+	})
+	hits, err := e.Search(context.Background(), "main", "needle in a colon path", 10)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	for _, h := range hits {
+		if h.Path == "we:ird.txt" {
+			if h.Line != 1 {
+				t.Errorf("line = %d, want 1", h.Line)
+			}
+			return
+		}
+	}
+	t.Fatalf("a path containing a colon was not returned; got %+v", hits)
+}
+
+// The limit bounds the result even when many files match.
+//
+// git grep's --max-count is per file, so a repository with many matching files
+// produces files*limit lines. Reading must stop at the limit rather than
+// buffering all of it and discarding the remainder.
+func TestSearchLimitIsGlobalNotPerFile(t *testing.T) {
+	files := map[string]string{}
+	for i := 0; i < 20; i++ {
+		// Several matching lines per file, so a per-file cap alone cannot
+		// produce the expected total.
+		files[fmt.Sprintf("f%02d.txt", i)] = strings.Repeat("needle everywhere\n", 5)
+	}
+	e := fixtureWith(t, files)
+
+	hits, err := e.Search(context.Background(), "main", "needle everywhere", 3)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(hits) != 3 {
+		t.Fatalf("got %d hits, want exactly 3 across %d matching files", len(hits), len(files))
 	}
 }
 

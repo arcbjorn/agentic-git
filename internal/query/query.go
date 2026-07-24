@@ -14,9 +14,11 @@
 package query
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -564,6 +566,14 @@ type SearchHit struct {
 // Fixed-string, not regex: an agent-supplied pattern is untrusted input, and a
 // pathological regex against a large repository is a denial of service. Callers
 // wanting regex should be given it deliberately, with a timeout.
+//
+// The output is streamed and reading stops at the limit. git grep's
+// --max-count is per *file*, not per invocation, so it does not bound the
+// result: a repository with 2000 matching files answers a 20-hit query with
+// 40000 lines. Buffering that to discard all but 20 would make the cost of a
+// bounded query scale with the size of the repository, which is the failure
+// mode the limits in this package exist to prevent. Closing the pipe early
+// also lets git stop searching rather than scan to the end.
 func (e *Engine) Search(ctx context.Context, ref, pattern string, limit int) ([]SearchHit, error) {
 	if ref == "" {
 		ref = "HEAD"
@@ -577,38 +587,88 @@ func (e *Engine) Search(ctx context.Context, ref, pattern string, limit int) ([]
 	if len(pattern) > 1024 {
 		return nil, errors.New("search pattern is too long")
 	}
-
 	limit = clampLimit(limit)
-	res, err := e.git.Run(ctx, e.path, "grep",
-		"--fixed-strings", "--line-number", "--no-color",
-		"--max-count="+strconv.Itoa(limit),
-		"-I", // skip binary files
-		"-e", pattern,
-		ref)
-	if err != nil {
-		// grep exits 1 with no output when nothing matches; that is an empty
-		// result, not an error.
-		if res.Stdout == "" && res.Stderr == "" {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("search: %w", err)
-	}
 
+	// Cancelling this context is what stops git once enough hits are read.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	var runErr error
+	// Kept so a genuine failure can be told from "no match": grep exits 1 in
+	// both cases, and an empty stderr is what distinguishes them.
+	var stderr strings.Builder
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// -z NUL-terminates the filename, so a path containing a colon parses
+		// correctly. Without it, "we:ird.txt" splits at the wrong colon and the
+		// line number fails to parse, silently dropping the hit.
+		runErr = e.git.RunPipe(ctx, gitcmd.Pipe{
+			Dir: e.path,
+			Args: []string{"grep",
+				"-z", "--fixed-strings", "--line-number", "--no-color",
+				"--max-count=" + strconv.Itoa(limit),
+				"-I", // skip binary files
+				"-e", pattern,
+				ref},
+			Stdout: pw,
+			Stderr: &stderr,
+		})
+		// Close cleanly regardless of how git exited: a non-zero status is
+		// judged below, once it is known whether anything was parsed. Passing it
+		// to the reader instead would turn "no match" -- grep's exit 1 -- into a
+		// read error.
+		pw.Close()
+	}()
+
+	hits, parseErr := scanGrepZ(pr, ref, limit)
+	// Stop git and drain, so the goroutine cannot outlive this call.
+	cancel()
+	pr.Close()
+	<-done
+
+	if parseErr != nil {
+		return nil, fmt.Errorf("search: %w", parseErr)
+	}
+	// A non-zero exit after hits were read is expected: reading stops at the
+	// limit, so git is killed mid-search and reports failure for that alone.
+	if runErr != nil && len(hits) == 0 {
+		// grep exits 1 with nothing on stderr when the pattern simply is not
+		// present. That is an empty result, not an error. A bad ref, by
+		// contrast, explains itself on stderr and must not be reported as
+		// "no matches found".
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("%w: ref %q", ErrNotFound, ref)
+		}
+		return nil, nil
+	}
+	return hits, nil
+}
+
+// scanGrepZ parses `git grep -z --line-number` output, stopping at limit.
+//
+// Each match is "<ref>:<path>" NUL "<line>" NUL "<text>" LF. Only the filename
+// is NUL-terminated; the ref stays colon-joined to it, and is stripped by
+// prefix since the caller knows the exact ref string it asked for.
+func scanGrepZ(r io.Reader, ref string, limit int) ([]SearchHit, error) {
 	var hits []SearchHit
-	for _, line := range strings.Split(res.Stdout, "\n") {
+
+	sc := bufio.NewScanner(r)
+	// A single matched line can be long; cap it rather than failing the search.
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	for sc.Scan() {
+		line := sc.Text()
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		// <ref>:<path>:<line>:<text>
-		rest, ok := strings.CutPrefix(line, ref+":")
-		if !ok {
-			rest = line
-		}
-		path, after, ok := strings.Cut(rest, ":")
+		path, after, ok := strings.Cut(line, "\x00")
 		if !ok {
 			continue
 		}
-		num, text, ok := strings.Cut(after, ":")
+		path = strings.TrimPrefix(path, ref+":")
+		num, text, ok := strings.Cut(after, "\x00")
 		if !ok {
 			continue
 		}
@@ -618,8 +678,15 @@ func (e *Engine) Search(ctx context.Context, ref, pattern string, limit int) ([]
 		}
 		hits = append(hits, SearchHit{Path: path, Line: n, Text: truncate(text, 500)})
 		if len(hits) >= limit {
-			break
+			return hits, nil
 		}
+	}
+	if err := sc.Err(); err != nil {
+		// The pipe closing under us is how an early stop looks, not a failure.
+		if errors.Is(err, io.ErrClosedPipe) {
+			return hits, nil
+		}
+		return hits, err
 	}
 	return hits, nil
 }
