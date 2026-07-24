@@ -1,0 +1,29 @@
+# agentic-git identities. Copy to /etc/agentic-git/authorized_keys.
+#
+# Standard OpenSSH authorized_keys format. The comment field carries the
+# identity and its grants:
+#
+#   <keytype> <key> <name>:read=<repos>,write=<repos>
+#
+# - <name> is what appears in the logs for every request that key makes.
+# - read=*  grants read on every mirrored repository.
+# - write=  is parsed and enforced by the authorization layer, but this phase
+#           does not serve receive-pack at all, so pushes are refused
+#           regardless. Grant it now only if you want the ACL ready.
+# - A repository not listed is invisible, not read-only: an unauthorized clone
+#   is refused with the same "not found" a missing repo gets, so a client
+#   cannot enumerate what exists.
+#
+# Generate a key per agent, never share one:
+#   ssh-keygen -t ed25519 -N '' -C '' -f ~/.ssh/agentic-git-watch
+#
+# Then add its public key here with a scope.
+
+# A monitoring agent that reads everything but writes nothing.
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...  watch:read=*
+
+# A build agent scoped to one repository.
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...  builder:read=odin
+
+# ArgoCD or another deploy client that only needs the infra repo.
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...  argocd:read=infra
