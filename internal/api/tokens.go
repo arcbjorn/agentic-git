@@ -1,0 +1,114 @@
+package api
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/arcbjorn/agentic-git/internal/authz"
+)
+
+// Token files carry one entry per line:
+//
+//	<sha256-hex>  <name>:read=<repos>
+//
+// The token itself is never stored — only its SHA-256. A leaked token file is
+// then not a set of working credentials, which matters because this file sits
+// next to the config rather than in a secret store. The grant syntax is
+// identical to authorized_keys so there is one thing to learn, not two.
+
+// LoadTokens reads a token file into a lookup table.
+func LoadTokens(path string) (map[string]*authz.Identity, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open token file: %w", err)
+	}
+	defer f.Close()
+	return ParseTokens(f)
+}
+
+// ParseTokens parses token entries from r.
+func ParseTokens(r io.Reader) (map[string]*authz.Identity, error) {
+	// Keyed by hash, not by token: the plaintext never exists here.
+	byHash := map[string]*authz.Identity{}
+
+	sc := bufio.NewScanner(r)
+	line := 0
+	for sc.Scan() {
+		line++
+		text := strings.TrimSpace(sc.Text())
+		if text == "" || strings.HasPrefix(text, "#") {
+			continue
+		}
+
+		hash, grant, ok := strings.Cut(text, " ")
+		if !ok {
+			hash, grant, ok = strings.Cut(text, "\t")
+		}
+		if !ok {
+			return nil, fmt.Errorf("line %d: want \"<sha256> <name>:read=...\"", line)
+		}
+		hash = strings.ToLower(strings.TrimSpace(hash))
+		grant = strings.TrimSpace(grant)
+
+		raw, err := hex.DecodeString(hash)
+		if err != nil || len(raw) != sha256.Size {
+			return nil, fmt.Errorf("line %d: first field must be a sha256 hex digest", line)
+		}
+
+		id, err := authz.ParseGrant(grant)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", line, err)
+		}
+		if prev, exists := byHash[hash]; exists {
+			return nil, fmt.Errorf("line %d: token already assigned to identity %q", line, prev.Name)
+		}
+		byHash[hash] = id
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read token file: %w", err)
+	}
+	return byHash, nil
+}
+
+// LookupToken resolves a plaintext token to its identity.
+//
+// The comparison is constant-time. Map lookup on the hash already avoids
+// leaking via timing, but comparing the digests explicitly keeps that property
+// obvious rather than incidental.
+func LookupToken(tokens map[string]*authz.Identity, token string) (*authz.Identity, bool) {
+	if token == "" {
+		return nil, false
+	}
+	sum := sha256.Sum256([]byte(token))
+	want := hex.EncodeToString(sum[:])
+
+	for hash, id := range tokens {
+		if subtle.ConstantTimeCompare([]byte(hash), []byte(want)) == 1 {
+			return id, true
+		}
+	}
+	return nil, false
+}
+
+// GenerateToken returns a new random token and its SHA-256 digest.
+//
+// 32 bytes of crypto/rand: long enough that guessing is not a threat model, and
+// URL-safe so it survives being pasted into an environment variable or a curl
+// command without escaping.
+func GenerateToken() (token, hash string, err error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("generate token: %w", err)
+	}
+	token = base64.RawURLEncoding.EncodeToString(buf)
+	sum := sha256.Sum256([]byte(token))
+	return token, hex.EncodeToString(sum[:]), nil
+}
