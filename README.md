@@ -3,17 +3,17 @@
 A git mirror and git server, built for agents rather than people.
 
 It keeps bare mirrors of upstream repositories, verifies they are actually
-restorable, and serves them over SSH with a per-agent key and an explicit
-per-repository scope.
+restorable, and hosts repositories of its own — served over SSH or HTTP with a
+per-agent credential and an explicit per-repository scope.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
-  <img alt="GitHub is fetched into a mirror that verifies every clone and stores bare mirrors on disk. Those are served two ways: git over SSH on port 2223, and a JSON read API on port 2224. Each agent connects with its own key or token, scoped to specific repositories." src="docs/architecture.svg" width="100%">
+  <img alt="GitHub is fetched into a mirror that verifies every clone and stores bare repositories on disk. Those are served three ways: git over SSH on port 2223, git over smart HTTP on port 2225, and a JSON read API on port 2224. Each agent connects with its own key or token, scoped to specific repositories. Pushing to a mirror needs -allow-push plus a write grant; a native repository needs only the write grant." src="docs/architecture.svg" width="100%">
 </picture>
 
 ## Why this exists
 
-Two problems, one tool:
+Three problems, one tool:
 
 1. **Derisking a single upstream.** If GitHub is unreachable — outage, account
    issue, a repository removed — you want a complete local copy that you can
@@ -21,20 +21,27 @@ Two problems, one tool:
 2. **Giving agents scoped git access.** An agent should read the repositories it
    needs and nothing else, with a credential that is its own and can be revoked
    without touching anyone else's.
+3. **Somewhere for an agent to put things.** Work an agent produces needs a home
+   that is not a mirror of anything — a repository this server owns outright.
+   Those are *native* repositories, and they behave like a normal git remote.
 
-GitHub stays the source of truth. This never writes upstream, and nothing here
-competes with it for authority — so there is no second write path and no
-split-brain.
+For mirrors, GitHub stays the source of truth: this never writes upstream, and
+nothing here competes with it for authority, so there is no second write path
+and no split-brain. Native repositories have no upstream to conflict with —
+this server is their origin.
 
 ## What it deliberately does not do
 
 - **It does not reimplement git.** Transport and pack negotiation are handled by
   the system `git` binary. Reimplementing them is a large, security-sensitive
   surface whose failure mode is corrupting or losing repositories.
-- **It does not accept pushes unless told to.** Serving is read-only by default.
-  Writes need `-allow-push` on the server *and* a `write=` grant on the
-  identity, and the server refuses to start with pushes enabled but no audit
-  log.
+- **It does not accept pushes to a mirror unless told to.** A mirror's authority
+  lives upstream, so writing to it would silently diverge it; that needs
+  `-allow-push` on the server *and* a `write=` grant on the identity. Native
+  repositories accept writes without the flag, because this server is their
+  origin and refusing would leave them with no way to be written at all. Either
+  way the `write=` grant is required, and any configuration that can accept a
+  write refuses to start without an audit log.
 - **It does not discover repositories.** What gets mirrored is an explicit list,
   reviewable in a diff.
 
@@ -62,12 +69,17 @@ sudo cp deploy/*.service deploy/*.timer /etc/systemd/system/
 sudo -u agentic-git agentic-git keygen
 
 # Bind the tailnet address, not 0.0.0.0
-echo "AGENTIC_GIT_ADDR=$(tailscale ip -4):2223"     | sudo tee /etc/agentic-git/serve.env
-echo "AGENTIC_GIT_API_ADDR=$(tailscale ip -4):2224" | sudo tee /etc/agentic-git/api.env
+echo "AGENTIC_GIT_ADDR=$(tailscale ip -4):2223"      | sudo tee /etc/agentic-git/serve.env
+echo "AGENTIC_GIT_API_ADDR=$(tailscale ip -4):2224"  | sudo tee /etc/agentic-git/api.env
+echo "AGENTIC_GIT_HTTP_ADDR=$(tailscale ip -4):2225" | sudo tee /etc/agentic-git/http.env
 
 sudo systemctl enable --now agentic-git-mirror.timer
 sudo systemctl enable --now agentic-git-serve.service
 sudo systemctl enable --now agentic-git-api.service
+sudo systemctl enable --now agentic-git-http.service   # only if you want HTTP
+
+# Native repos are declared in repos.toml but created explicitly:
+sudo -u agentic-git agentic-git init scratch
 ```
 
 If the upstreams are private, give the service user a deploy key at
@@ -78,11 +90,12 @@ If the upstreams are private, give the service user a deploy key at
 ```bash
 agentic-git mirror                 # sync every configured repo once
 agentic-git mirror -once=false     # or run as a loop instead of a timer
+agentic-git init scratch           # create a native repo (one with no upstream)
 agentic-git status                 # human-readable freshness table
 agentic-git status -json           # same thing, for an agent
 agentic-git verify                 # re-check integrity, no network
-agentic-git serve -addr HOST:2223  # read-only SSH server
-agentic-git serve -allow-push ...  # accept writes (see below)
+agentic-git serve -addr HOST:2223  # git over SSH
+agentic-git http  -addr HOST:2225  # git over smart HTTP
 agentic-git audit                  # who changed which ref, and from what
 agentic-git api -addr HOST:2224    # JSON read API for agents
 agentic-git token watch:read='*'   # mint a bearer token
@@ -91,28 +104,88 @@ agentic-git token watch:read='*'   # mint a bearer token
 `status` and `verify` exit non-zero when anything needs attention, so either can
 be a monitoring check with no wrapper script.
 
-Clone through it:
+Clone through it, over SSH with a key:
 
 ```bash
 git clone ssh://git@<tailscale-host>:2223/infra.git
 ```
 
-## Accepting pushes
-
-Off by default. Turning it on takes two independent decisions, because either
-one alone is a mistake waiting to happen:
+or over HTTP with a token, for anything without a key — CI runners, containers,
+short-lived agents:
 
 ```bash
-# 1. the server must be willing to accept writes at all
+git clone http://git:$TOKEN@<tailscale-host>:2225/infra.git
+```
+
+Both doors lead to the same rules: the same identities, the same per-repository
+grants, and the same audit log.
+
+## Repositories with no upstream
+
+A repo entry with no `source` is *native*: it has no upstream, and this server
+is its origin. It is the place to put work that is not a copy of anything.
+
+```toml
+[[repo]]
+name = "scratch"
+```
+
+```bash
+agentic-git init scratch    # create it once; declaring it does not create it
+```
+
+From there it behaves like a normal git remote:
+
+```bash
+git clone http://git:$TOKEN@<host>:2225/scratch.git
+cd scratch && git commit --allow-empty -m "work" && git push
+```
+
+Native repos differ from mirrors in exactly the ways that follow from having no
+upstream, and nowhere else:
+
+- **Nothing syncs them.** `mirror` skips them entirely — there is nothing to
+  fetch, and a re-clone would destroy the only copy that exists.
+- **`status` does not track freshness for them.** There is nothing to be fresh
+  with respect to, so they report `native` rather than being permanently stale.
+  A declared repo that was never created reports `MISSING` and says how to fix
+  it.
+- **They accept pushes without `-allow-push`.** A repository whose only copy
+  lives here is useless read-only. The `write=` grant on the identity is still
+  required, so this widens *which repositories* accept writes, never *who* may
+  write them.
+- **`verify` tolerates them being empty**, since a repo created but not yet
+  pushed to is a legitimate state rather than a broken mirror.
+
+On the first push, if `HEAD` still points at a branch that does not exist —
+`init` creates it pointing at git's default name, which may not be the branch
+you push — it adopts the pushed branch. Without that, every later clone
+succeeds but checks out nothing.
+
+## Accepting pushes
+
+Whether a repository accepts a write depends on what it is. A native repo has no
+upstream, so it accepts pushes from any identity holding a `write=` grant. A
+mirror's authority lives upstream, so writing to it would diverge it from the
+thing it reproduces — that takes a second, deliberate decision:
+
+```bash
+# 1. the server must be willing to write to mirrors at all
 agentic-git serve -allow-push -audit /var/lib/agentic-git/audit.jsonl ...
 
 # 2. the identity must hold a write grant on that repository
-#    (in authorized_keys)
+#    (in authorized_keys, or in the token file for HTTP)
 ssh-ed25519 AAAAC3Nz... deployer:write=infra
 ```
 
-Enabling `-allow-push` without an audit log is refused at startup. An accepted
-write that nobody recorded is exactly the failure this is meant to prevent.
+The grant is required in both cases. `-allow-push` only widens which
+repositories are eligible; it never grants anyone access they did not already
+have.
+
+Any configuration that can accept a write is refused at startup without an audit
+log — whether that is `-allow-push` or simply having a native repo configured.
+An accepted write that nobody recorded is exactly the failure this is meant to
+prevent.
 
 Every accepted ref update is recorded with the identity, repository, ref, both
 SHAs, and the client address:
@@ -130,10 +203,14 @@ logged at warn level, so they surface in the journal without reading the log.
 
 **How changes are captured:** `git-receive-pack` does not tell its parent which
 refs it moved, so every push is bracketed by a full ref snapshot and the two are
-diffed. The alternative — installing an update hook into each mirror — would
+diffed. The alternative — installing an update hook into each repository — would
 mean writing executable files into repositories this program otherwise only
 reads, and a hook that silently fails to install produces unaudited writes.
 Diffing cannot silently skip a ref.
+
+Both transports run the same capture code, so a push produces the same record
+whether it arrived over SSH or HTTP. An audit trail whose contents depend on
+which port the client used is not one you can reason about.
 
 ## The read API
 
@@ -207,17 +284,22 @@ scope.
 
 ## Configuration
 
-`repos.toml` lists what to mirror; `authorized_keys` lists who may read it. Both
-have annotated examples under `deploy/`.
+`repos.toml` lists the repositories; `authorized_keys` lists who may reach them.
+Both have annotated examples under `deploy/`.
 
 ```toml
 data_dir = "/var/lib/agentic-git/repos"
 default_interval = "6h"
 
+# A mirror: source is upstream, refreshed on a timer.
 [[repo]]
 name = "infra"
 source = "git@github.com:acme/infra.git"
 interval = "1h"
+
+# A native repo: no source, so this server is its origin.
+[[repo]]
+name = "scratch"
 ```
 
 ```
@@ -241,14 +323,19 @@ between a backup and the belief in one.
 
 ## Security model
 
-- **Identity is the key, not the username.** The SSH username is ignored; the
-  offered public key selects the identity, and an unlisted key is rejected.
+- **Identity is the credential, not the username.** Over SSH the username is
+  ignored and the offered public key selects the identity; over HTTP it is the
+  token. An unlisted key or unknown token is rejected.
 - **Repositories are opaque unless granted.** An unauthorized repo and a
   nonexistent one produce the same "not found", so probing cannot enumerate
-  what exists.
+  what exists. This holds on both transports.
 - **Two commands are reachable, at most.** `git-upload-pack` always;
-  `git-receive-pack` only with `-allow-push` *and* a write grant. Shell requests
-  and every other command are refused.
+  `git-receive-pack` only with a write grant, and additionally `-allow-push`
+  when the target is a mirror. Shell requests and every other command are
+  refused.
+- **Only the smart HTTP protocol is served.** The dumb transport would expose
+  the object database over static paths, so a request without a service
+  parameter is refused rather than falling back to it.
 - **Repository names are validated three times** — parsed, checked against the
   same rules the config uses, then confirmed to resolve inside the data
   directory. This is the one input that arrives from a remote client.
@@ -256,14 +343,17 @@ between a backup and the belief in one.
   `internal/gitcmd`, which passes arguments as a slice, replaces the
   environment rather than inheriting it, and bounds every call with a timeout.
 
-- **Writes are gated twice and always recorded.** `-allow-push` on the server
-  and a `write=` grant on the identity are both required, and the server will
-  not start with pushes enabled but no audit log.
+- **Writes always need a grant, and are always recorded.** A `write=` grant on
+  the identity is required in every case; writing to a *mirror* additionally
+  requires `-allow-push`. Any configuration that can accept a write — the flag,
+  or simply a native repo being configured — refuses to start without an audit
+  log.
 
-The unit files run the service unprivileged with `ProtectSystem=strict`. The
-serving unit ships with `ReadOnlyPaths` on the data directory since it does not
-write by default; enabling `-allow-push` requires swapping that for
-`ReadWritePaths`.
+The unit files run the service unprivileged with `ProtectSystem=strict`. The API
+unit ships with `ReadOnlyPaths` on the data directory because it only ever
+reads. The HTTP unit uses `ReadWritePaths`, since a push updates refs and
+appends to the audit log; the SSH unit needs the same swap when you enable
+`-allow-push`.
 
 ## Testing
 
@@ -271,20 +361,24 @@ write by default; enabling `-allow-push` requires swapping that for
 go test ./...
 ```
 
-The SSH tests are genuine end-to-end: they start the server, connect a real
-`git` client over a real SSH connection, and assert both that authorized clones
-succeed and that unauthorized ones fail. Two real bugs — a deadlock streaming
-stdin from an SSH channel, and an invalid `upload-pack` flag — were only visible
-through those tests, not through unit tests of the parsing.
+The transport tests are genuine end-to-end: they start the server, drive a real
+`git` client over a real SSH connection or a real HTTP listener, and assert both
+that authorized clones and pushes succeed and that unauthorized ones fail.
+Several real bugs were only visible through them — a deadlock streaming stdin
+from an SSH channel, an invalid `upload-pack` flag, and a freshly created repo
+whose `HEAD` pointed at a branch the first push never created, so every clone
+silently checked out nothing.
 
 ## Status
 
-All four planned phases are implemented:
+All five planned phases are implemented:
 
 1. mirroring with real verification and staleness tracking
 2. read-only SSH serving with per-agent scopes
 3. push support, gated twice and fully audited
 4. a JSON read API for log, tree, blob, diff, and search
+5. native repositories and a smart HTTP transport, so it works as an ordinary
+   git remote as well as a mirror
 
 Odin integration is wired: the `maint` profile's `git-inspect` skill reads
 history through the API with a scoped token.
