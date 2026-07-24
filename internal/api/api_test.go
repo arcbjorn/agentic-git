@@ -356,6 +356,32 @@ func TestParseTokensRejectsBadEntries(t *testing.T) {
 	}
 }
 
+// Two tokens sharing an identity name are refused, matching authorized_keys.
+//
+// A token can push over smart HTTP, and the audit log records the identity
+// name. If two live tokens both call themselves "worker" then a recorded push
+// does not identify which credential made it, and revoking the wrong one leaves
+// the write path open.
+func TestParseTokensRejectsDuplicateNames(t *testing.T) {
+	_, first, _ := GenerateToken()
+	_, second, _ := GenerateToken()
+
+	body := first + " worker:read=odin\n" + second + " worker:write=scratch\n"
+	_, err := ParseTokens(strings.NewReader(body))
+	if err == nil {
+		t.Fatal("expected two tokens named \"worker\" to be rejected")
+	}
+	if !strings.Contains(err.Error(), "already used by another token") {
+		t.Errorf("unexpected error: %v", err)
+	}
+
+	// Distinct names remain fine, so the check does not reject a valid file.
+	ok := first + " worker:read=odin\n" + second + " deployer:write=scratch\n"
+	if _, err := ParseTokens(strings.NewReader(ok)); err != nil {
+		t.Errorf("distinct names should load: %v", err)
+	}
+}
+
 func TestLimitsAreEnforcedByQueryLayer(t *testing.T) {
 	// The API passes limits straight through, so the clamp lives in query.
 	// This guards against the API growing its own unbounded path later.

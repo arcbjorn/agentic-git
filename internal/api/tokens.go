@@ -39,6 +39,13 @@ func ParseTokens(r io.Reader) (map[string]*authz.Identity, error) {
 	// Keyed by hash, not by token: the plaintext never exists here.
 	byHash := map[string]*authz.Identity{}
 
+	// Tracks identity names already claimed. Two tokens sharing a name make the
+	// audit log ambiguous about which credential acted, exactly as two keys
+	// sharing one would -- and a token can push over smart HTTP, so the record
+	// it leaves has to identify a single revocable credential. authorized_keys
+	// refuses this at load; the token file holds the same line.
+	names := map[string]bool{}
+
 	sc := bufio.NewScanner(r)
 	line := 0
 	for sc.Scan() {
@@ -70,6 +77,10 @@ func ParseTokens(r io.Reader) (map[string]*authz.Identity, error) {
 		if prev, exists := byHash[hash]; exists {
 			return nil, fmt.Errorf("line %d: token already assigned to identity %q", line, prev.Name)
 		}
+		if names[id.Name] {
+			return nil, fmt.Errorf("line %d: identity name %q is already used by another token; names must be unique", line, id.Name)
+		}
+		names[id.Name] = true
 		byHash[hash] = id
 	}
 	if err := sc.Err(); err != nil {

@@ -344,7 +344,9 @@ between a backup and the belief in one.
   from the fingerprint the handshake proved, so a name can never stand in for a
   credential. Identity names must also be unique — two keys sharing one is
   refused at startup, since an audit record naming `worker` has to mean exactly
-  one key.
+  one key. The token file holds the same line: a token can push over HTTP and
+  lands in the same audit log, so two tokens answering to one name would make a
+  recorded write impossible to attribute to a single revocable credential.
 - **Repositories are opaque unless granted.** An unauthorized repo and a
   nonexistent one produce the same "not found", so probing cannot enumerate
   what exists. This holds on both transports.

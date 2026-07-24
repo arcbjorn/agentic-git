@@ -16,6 +16,11 @@
 # copy of this file is therefore not a set of working credentials. The grant
 # syntax is identical to authorized_keys, so there is one thing to learn.
 #
+# <name> must be unique across this file. Two tokens sharing a name is refused
+# at startup: a token can push, the audit log records the name, and two live
+# credentials answering to "worker" make a recorded write impossible to pin to
+# one of them — so revoking the wrong line would leave the other still writing.
+#
 # Mint a token (the plaintext is printed once and not saved anywhere):
 #
 #   agentic-git token watch:read='*'
