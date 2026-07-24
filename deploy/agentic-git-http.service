@@ -1,0 +1,60 @@
+# Git over smart HTTP.
+#
+# The same repositories the SSH server offers, reachable by anything that can
+# send a token instead of holding a key: CI runners, containers, short-lived
+# agents. Authorization is identical -- same identities, same grants, same audit
+# log -- so this is another door to one set of rules, not a second policy.
+#
+# As with the API there is no TLS here on purpose: terminating it belongs to the
+# network layer, and a half-configured TLS listener is worse than an honest
+# plaintext one on a trusted interface. Set AGENTIC_GIT_HTTP_ADDR in
+# /etc/agentic-git/http.env.
+
+[Unit]
+Description=agentic-git smart HTTP server
+Documentation=https://github.com/arcbjorn/agentic-git
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentic-git
+Group=agentic-git
+
+# AGENTIC_GIT_HTTP_ADDR=100.x.y.z:2225
+EnvironmentFile=/etc/agentic-git/http.env
+
+# Native repos accept pushes without -allow-push, since this server is their
+# origin. Add -allow-push only to also accept writes to mirrors, which diverges
+# them from their upstream.
+ExecStart=/usr/local/bin/agentic-git http \
+    -config /etc/agentic-git/repos.toml \
+    -tokens /etc/agentic-git/tokens \
+    -audit /var/lib/agentic-git/audit.jsonl \
+    -addr ${AGENTIC_GIT_HTTP_ADDR} \
+    -json
+
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Unlike the API unit, this one must be able to write: a push updates refs and
+# objects, and every accepted write appends to the audit log.
+ReadWritePaths=/var/lib/agentic-git
+
+[Install]
+WantedBy=multi-user.target
