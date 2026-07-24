@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -91,22 +90,21 @@ func ParseTokens(r io.Reader) (map[string]*authz.Identity, error) {
 
 // LookupToken resolves a plaintext token to its identity.
 //
-// The comparison is constant-time. Map lookup on the hash already avoids
-// leaking via timing, but comparing the digests explicitly keeps that property
-// obvious rather than incidental.
+// The presented token is hashed and the digest is looked up directly, which is
+// what makes this O(1) in the number of tokens rather than a scan of them.
+//
+// There is deliberately no constant-time comparison here. What must not leak is
+// the token, and by this point it has already been through SHA-256: an attacker
+// who learned a stored digest byte by byte could not invert it into a working
+// credential. Comparing digests in constant time would protect a secret that is
+// not in this comparison, at the cost of making the lookup linear.
 func LookupToken(tokens map[string]*authz.Identity, token string) (*authz.Identity, bool) {
 	if token == "" {
 		return nil, false
 	}
 	sum := sha256.Sum256([]byte(token))
-	want := hex.EncodeToString(sum[:])
-
-	for hash, id := range tokens {
-		if subtle.ConstantTimeCompare([]byte(hash), []byte(want)) == 1 {
-			return id, true
-		}
-	}
-	return nil, false
+	id, ok := tokens[hex.EncodeToString(sum[:])]
+	return id, ok
 }
 
 // GenerateToken returns a new random token and its SHA-256 digest.
