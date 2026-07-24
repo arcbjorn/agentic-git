@@ -143,48 +143,53 @@ func (s service) subcommand() string { return strings.TrimPrefix(string(s), "git
 // return 404, so the endpoint cannot be used to enumerate repositories. Only a
 // missing or invalid credential produces 401, because a client that supplied no
 // credential needs to be told to supply one.
-func (s *Server) authorize(w http.ResponseWriter, r *http.Request, svc service) (name, path string, ok bool) {
+//
+// The resolved identity is returned rather than looked up again by the caller:
+// a push has to record who made it, and re-deriving that from the request a
+// second time both repeats the digest comparison and leaves the caller holding
+// a value it has to trust is non-nil.
+func (s *Server) authorize(w http.ResponseWriter, r *http.Request, svc service) (id *authz.Identity, name, path string, ok bool) {
 	id, authed := s.identify(r)
 	if !authed {
 		// The realm prompts git to retry with credentials rather than failing
 		// outright, which is what makes `git clone` prompt for a token.
 		w.Header().Set("WWW-Authenticate", `Basic realm="agentic-git"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return "", "", false
+		return nil, "", "", false
 	}
 
 	name = strings.TrimSuffix(r.PathValue("repo"), ".git")
 	if err := config.ValidateName(name); err != nil {
 		http.Error(w, "repository not found", http.StatusNotFound)
-		return "", "", false
+		return nil, "", "", false
 	}
 
 	access := id.Can(name)
 	if access < authz.Read {
 		s.log.Warn("denied", "identity", id.Name, "repo", name, "service", svc)
 		http.Error(w, "repository not found", http.StatusNotFound)
-		return "", "", false
+		return nil, "", "", false
 	}
 
 	if svc == receivePack {
 		if !s.cfg.AllowPush && !s.native(name) {
 			s.log.Warn("push refused: server is read-only", "identity", id.Name, "repo", name)
 			http.Error(w, "this server is read-only for mirrors; push is not enabled", http.StatusForbidden)
-			return "", "", false
+			return nil, "", "", false
 		}
 		if access < authz.Write {
 			s.log.Warn("push denied: no write grant", "identity", id.Name, "repo", name)
 			http.Error(w, "you do not have write access to this repository", http.StatusForbidden)
-			return "", "", false
+			return nil, "", "", false
 		}
 	}
 
 	path, err := s.resolveRepo(name)
 	if err != nil {
 		http.Error(w, "repository not found", http.StatusNotFound)
-		return "", "", false
+		return nil, "", "", false
 	}
-	return name, path, true
+	return id, name, path, true
 }
 
 // resolveRepo maps a validated name to its path and confirms containment,
@@ -228,7 +233,7 @@ func (s *Server) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	name, path, ok := s.authorize(w, r, svc)
+	_, name, path, ok := s.authorize(w, r, svc)
 	if !ok {
 		return
 	}
@@ -272,7 +277,7 @@ func (s *Server) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	if !checkContentType(w, r, uploadPack) {
 		return
 	}
-	name, path, ok := s.authorize(w, r, uploadPack)
+	_, name, path, ok := s.authorize(w, r, uploadPack)
 	if !ok {
 		return
 	}

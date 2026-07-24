@@ -16,12 +16,11 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request) {
 	if !checkContentType(w, r, receivePack) {
 		return
 	}
-	name, path, ok := s.authorize(w, r, receivePack)
+	id, name, path, ok := s.authorize(w, r, receivePack)
 	if !ok {
 		return
 	}
 
-	id, _ := s.identify(r)
 	s.log.Info("receive-pack", "identity", id.Name, "repo", name, "transport", "http")
 
 	// Unbounded on purpose: here the request body is the pack being pushed, so
