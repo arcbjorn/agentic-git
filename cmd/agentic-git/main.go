@@ -345,9 +345,14 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Corrupt state yields a usable empty store alongside the error, the same as
+	// it does for `mirror` and `api`. Bailing out here would withhold the
+	// per-repo table at exactly the moment it is most wanted: every mirror then
+	// reads as never-synced, which is the honest answer and still exits
+	// non-zero. The warning goes to stderr so `-json` stays parseable.
 	st, err := store.Open(*statePath)
 	if err != nil {
-		return fmt.Errorf("state: %w", err)
+		fmt.Fprintf(os.Stderr, "agentic-git: %v\n", err)
 	}
 
 	now := time.Now().UTC()
