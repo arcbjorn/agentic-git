@@ -1,0 +1,22 @@
+# Schedule for agentic-git-mirror.service.
+#
+# The per-repo `interval` in repos.toml is not a scheduler — it is documentation
+# of intent. This timer is what actually fires. Keep the two roughly in step.
+
+[Unit]
+Description=agentic-git mirror sync schedule
+Documentation=https://github.com/arcbjorn/agentic-git
+
+[Timer]
+# Every 6 hours, plus shortly after boot so a restarted host re-syncs promptly.
+OnBootSec=10min
+OnUnitActiveSec=6h
+
+# Spread the start so a fleet does not hit GitHub in lockstep.
+RandomizedDelaySec=10min
+
+# Run a missed cycle after downtime instead of waiting for the next slot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
