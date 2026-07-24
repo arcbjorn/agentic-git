@@ -1,0 +1,56 @@
+# Read-only git server over SSH.
+#
+# Binds the Tailscale address, not 0.0.0.0: agents and CI reach this over the
+# tailnet, and nothing on the public interface should see it at all. Set
+# AGENTIC_GIT_ADDR in /etc/agentic-git/serve.env to the node's Tailscale IP.
+
+[Unit]
+Description=agentic-git read-only SSH server
+Documentation=https://github.com/arcbjorn/agentic-git
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentic-git
+Group=agentic-git
+
+# AGENTIC_GIT_ADDR=100.x.y.z:2223
+EnvironmentFile=/etc/agentic-git/serve.env
+
+# Read-only by default. To accept pushes, add -allow-push here and give the
+# relevant identities a write= grant in authorized_keys; BOTH are required.
+# Enabling pushes also needs ReadWritePaths below instead of ReadOnlyPaths.
+ExecStart=/usr/local/bin/agentic-git serve \
+    -config /etc/agentic-git/repos.toml \
+    -keys /etc/agentic-git/authorized_keys \
+    -host-key /var/lib/agentic-git/ssh_host_ed25519_key \
+    -addr ${AGENTIC_GIT_ADDR} \
+    -json
+
+Restart=on-failure
+RestartSec=5s
+
+# Port 2223 is unprivileged, so this never needs root or a capability.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Serving only reads. The mirror service owns writes, so this unit does not need
+# them. If you enable -allow-push above, swap this for:
+#   ReadWritePaths=/var/lib/agentic-git
+ReadOnlyPaths=/var/lib/agentic-git
+
+[Install]
+WantedBy=multi-user.target
