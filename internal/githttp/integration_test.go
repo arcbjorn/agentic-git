@@ -18,7 +18,7 @@ import (
 
 	"github.com/arcbjorn/agentic-git/internal/audit"
 	"github.com/arcbjorn/agentic-git/internal/authz"
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // These tests drive the real git binary against a real HTTP listener. Anything

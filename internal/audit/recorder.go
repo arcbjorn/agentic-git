@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // Recorder captures what a push changed and writes it to the log.

@@ -7,7 +7,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/arcbjorn/agentic-git/internal/audit"
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // receivePack serves a push and records what it changed.

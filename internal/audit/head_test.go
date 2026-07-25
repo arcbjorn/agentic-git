@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 func headTestRunner(t *testing.T) *gitcmd.Runner {

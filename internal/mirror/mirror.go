@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/arcbjorn/agentic-git/internal/config"
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // Mirrorer syncs repositories described by a Config.

@@ -22,7 +22,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // Bounds on result sizes. These are deliberately modest: the caller is usually

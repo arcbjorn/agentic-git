@@ -5,7 +5,7 @@ import (
 	"os"
 
 	"github.com/arcbjorn/agentic-git/internal/audit"
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // handleReceivePack accepts a push and records what it changed.

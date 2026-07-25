@@ -15,7 +15,7 @@ import (
 
 	"github.com/arcbjorn/agentic-git/internal/authz"
 	"github.com/arcbjorn/agentic-git/internal/config"
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 	"github.com/arcbjorn/agentic-git/internal/query"
 )
 

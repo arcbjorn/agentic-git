@@ -19,7 +19,7 @@ import (
 
 	"github.com/arcbjorn/agentic-git/internal/audit"
 	"github.com/arcbjorn/agentic-git/internal/authz"
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // These tests drive the server with a real git client over a real SSH

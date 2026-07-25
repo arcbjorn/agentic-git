@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcbjorn/agentic-git/internal/gitcmd"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // fixture builds a bare repository with a known history and returns an Engine.
