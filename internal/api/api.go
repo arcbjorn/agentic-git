@@ -30,9 +30,9 @@ import (
 
 	"github.com/arcbjorn/agentic-git/internal/authz"
 	"github.com/arcbjorn/agentic-git/internal/config"
-	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 	"github.com/arcbjorn/agentic-git/internal/query"
 	"github.com/arcbjorn/agentic-git/internal/store"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 // Config configures the API server.

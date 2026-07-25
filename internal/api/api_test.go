@@ -15,8 +15,8 @@ import (
 
 	"github.com/arcbjorn/agentic-git/internal/authz"
 	"github.com/arcbjorn/agentic-git/internal/config"
-	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 	"github.com/arcbjorn/agentic-git/internal/query"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }

@@ -32,11 +32,11 @@ import (
 	"github.com/arcbjorn/agentic-git/internal/audit"
 	"github.com/arcbjorn/agentic-git/internal/authz"
 	"github.com/arcbjorn/agentic-git/internal/config"
-	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 	"github.com/arcbjorn/agentic-git/internal/githttp"
 	"github.com/arcbjorn/agentic-git/internal/mirror"
 	"github.com/arcbjorn/agentic-git/internal/sshd"
 	"github.com/arcbjorn/agentic-git/internal/store"
+	"github.com/arcbjorn/agentic-git/pkg/gitcmd"
 )
 
 const usage = `agentic-git — a git mirror and server for agents
