@@ -177,3 +177,41 @@ func TestAllIsSorted(t *testing.T) {
 		t.Fatalf("not sorted: %v", []string{all[0].Name, all[1].Name, all[2].Name})
 	}
 }
+
+func TestRefreshSeesWhatAnotherProcessWrote(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	reader, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Refresh(); err != nil {
+		t.Fatalf("no file yet is no error: %v", err)
+	}
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for i, when := range []time.Time{first, first.Add(time.Hour)} {
+		writer.RecordSuccess("odin", when, "abc", 1, 1)
+		if err := writer.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if err := reader.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if e, ok := reader.Get("odin"); !ok || !e.LastSuccess.Equal(when) {
+			t.Fatalf("look %d: got %+v, want a success at %v", i, e, when)
+		}
+	}
+	// A broken file takes nothing away.
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Refresh(); err == nil {
+		t.Fatal("a broken file was taken")
+	}
+	if _, ok := reader.Get("odin"); !ok {
+		t.Fatal("a broken file emptied the state")
+	}
+}
