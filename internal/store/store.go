@@ -59,6 +59,8 @@ type Store struct {
 
 	mu      sync.Mutex
 	entries map[string]Entry
+	// read is the file that entries came from, to notice a newer one.
+	read os.FileInfo
 }
 
 // Open loads existing state, or starts empty if the file does not exist yet.
@@ -86,6 +88,36 @@ func Open(path string) (*Store, error) {
 		s.entries[e.Name] = e
 	}
 	return s, nil
+}
+
+// Refresh takes over what another process has written since the last look. The
+// mirror and the read API are separate processes, and without this the API would
+// report for ever what was true when it started.
+//
+// On an error the entries stay as they were: old state is better than none.
+func (s *Store) Refresh() error {
+	info, err := os.Stat(s.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("look at state: %w", err)
+	}
+	s.mu.Lock()
+	// Save replaces the file, so a newer one is another file.
+	same := s.read != nil && os.SameFile(s.read, info) && s.read.ModTime().Equal(info.ModTime()) && s.read.Size() == info.Size()
+	s.mu.Unlock()
+	if same {
+		return nil
+	}
+	fresh, err := Open(s.path)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.entries, s.read = fresh.entries, info
+	s.mu.Unlock()
+	return nil
 }
 
 // RecordSuccess marks a repository as synced and verified at now.
