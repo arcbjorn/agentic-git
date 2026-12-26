@@ -179,7 +179,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // repoSummary is what /v1/repos returns per repository.
 type repoSummary struct {
-	Name        string `json:"name"`
+	Name string `json:"name"`
+	// Native repositories have no upstream, so there is no success to be old.
+	// They are healthy when they are there.
+	Native      bool   `json:"native,omitempty"`
 	Healthy     bool   `json:"healthy"`
 	LastSuccess string `json:"last_success,omitempty"`
 	HeadSHA     string `json:"head_sha,omitempty"`
@@ -191,6 +194,11 @@ func (s *Server) handleRepos(w http.ResponseWriter, r *http.Request) {
 	id := identityFrom(r.Context())
 	out := []repoSummary{}
 
+	if s.cfg.Store != nil {
+		if err := s.cfg.Store.Refresh(); err != nil {
+			s.log.Warn("state not read again, the listing may be old", "err", err)
+		}
+	}
 	if s.cfg.Repos != nil {
 		for _, repo := range s.cfg.Repos.Repos {
 			// Only list what this identity may read, so the listing matches
@@ -199,7 +207,10 @@ func (s *Server) handleRepos(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			sum := repoSummary{Name: repo.Name}
-			if s.cfg.Store != nil {
+			if repo.Native() {
+				_, err := os.Stat(filepath.Join(s.cfg.Repos.Path(repo.Name), "HEAD"))
+				sum.Native, sum.Healthy = true, err == nil
+			} else if s.cfg.Store != nil {
 				if e, ok := s.cfg.Store.Get(repo.Name); ok {
 					sum.Healthy = e.Healthy()
 					sum.HeadSHA = e.HeadSHA
