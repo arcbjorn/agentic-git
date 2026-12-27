@@ -82,11 +82,25 @@ func (s *Source) Sync(ctx context.Context) (string, error) {
 	// remote's layout, and force it so a rewritten upstream history still
 	// converges instead of failing forever.
 	spec := fmt.Sprintf("+%s:%s", ref, ref)
-	if _, err := git.Run(ctx, s.Dir, "fetch", "--prune", "--no-tags",
-		"--depth=1", s.Remote, spec); err != nil {
+	args := []string{"fetch", "--prune", "--no-tags"}
+	if !s.hasHistory(ctx, ref) {
+		args = append(args, "--depth=1")
+	}
+	if _, err := git.Run(ctx, s.Dir, append(args, s.Remote, spec)...); err != nil {
 		return "", fmt.Errorf("fetch %s: %w", ref, err)
 	}
 	return s.Resolve(ctx, ref)
+}
+
+// hasHistory reports whether the mirror has more than the newest commit. A new one does not need
+// more. But when somebody fetched the rest, a fetch with a depth would cut it off again, and
+// whoever reads the mirror would see a repository with one commit.
+func (s *Source) hasHistory(ctx context.Context, ref string) bool {
+	if _, err := s.Resolve(ctx, ref); err != nil {
+		return false // nothing was fetched yet
+	}
+	shallow, err := s.runner().Run(ctx, s.Dir, "rev-parse", "--is-shallow-repository")
+	return err == nil && strings.TrimSpace(shallow.Stdout) == "false"
 }
 
 // Resolve reports the commit a ref points at in the local mirror.
