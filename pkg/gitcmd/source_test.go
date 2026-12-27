@@ -213,3 +213,36 @@ func TestSourceQualifiesRefs(t *testing.T) {
 		}
 	}
 }
+
+// A new mirror takes only the newest commit. Once somebody has fetched the rest, it stays: a fetch with a
+// depth cut it off again, and a reader of the mirror saw a repository with one commit.
+func TestSourceKeepsAHistoryThatIsThere(t *testing.T) {
+	git, dir := upstream(t, map[string]string{"a": "1"})
+	writeAndCommit(t, git, dir, map[string]string{"a": "2"}, "second")
+	ctx, remote := context.Background(), "file://"+dir // a plain path is fetched without a depth
+	source := NewSource(git, filepath.Join(t.TempDir(), "mirror.git"), remote, "main")
+	commits := func() string {
+		t.Helper()
+		commit, err := source.Sync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := git.Run(ctx, source.Dir, "rev-list", "--count", commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(res.Stdout)
+	}
+	for range 2 {
+		if got := commits(); got != "1" {
+			t.Errorf("a new mirror has %s commits", got)
+		}
+	}
+	if _, err := git.Run(ctx, source.Dir, "fetch", "--quiet", "--unshallow", remote); err != nil {
+		t.Fatal(err)
+	}
+	writeAndCommit(t, git, dir, map[string]string{"a": "3"}, "third")
+	if got := commits(); got != "3" {
+		t.Errorf("with its history the mirror has %s commits, want 3", got)
+	}
+}
